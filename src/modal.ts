@@ -1,4 +1,14 @@
-import { App, Component, Editor, MarkdownRenderer, Modal, Notice, TFile, TFolder } from "obsidian";
+import {
+  App,
+  Component,
+  Editor,
+  MarkdownRenderer,
+  Modal,
+  Notice,
+  Platform,
+  TFile,
+  TFolder,
+} from "obsidian";
 import { BibleData, LoadResult } from "./bible-data";
 import { formatPlainVerses, formatVerses, groupForInsert } from "./formatter";
 import type BibleVersePlugin from "./main";
@@ -10,6 +20,13 @@ import { BibleReference, IndexEntry, Version, VerseData } from "./types";
 import { shortLabel, versionNames } from "./versions";
 import { BUILD_CANCELLED } from "./verse-index";
 import { ConfirmBuildModal } from "./confirm-build-modal";
+import {
+  MODAL_EXPANDED_WIDTH,
+  ModalSize,
+  ResizeEdge,
+  dragModalSize,
+  sanitizeModalSize,
+} from "./modal-size";
 import { normalizeFolderPath } from "./paths";
 import { ResearchItem, chipLabels, groupChildren } from "./research";
 import { markCitations, nearestHeadingFor, renderCiteNav, stripFrontmatter } from "./cite-highlight";
@@ -60,7 +77,31 @@ interface PreviewOpts {
   searchInput?: string;
   /** 있으면 렌더 후 이 볼트 경로들을 가리키는 링크를 강조하고 첫 인용 위치로 스크롤 (인용한 설교) */
   highlightPaths?: string[];
+  /**
+   * 이 미리보기를 연 목록 줄(인용한 설교·연구 자료)의 노트 경로 — 미리보기 안의 링크를 따라가도 그대로
+   * 물려받아, 왼쪽 줄 표시와 「이전·다음 노트」(⌥↑↓)의 기준이 된다
+   */
+  rowPath?: string;
 }
+
+/** 창을 닫을 때 보던 미리보기 — 다시 열면 빈 화면의 「이어 보기」로 돌아간다 (plugin.resumePoint) */
+export interface ResumePoint {
+  query: string;
+  /** 칩에 보일 이름 — 「요한복음 3:16 › 설교 제목」 */
+  label: string;
+  opts: PreviewOpts;
+}
+
+/** 절 목록을 끌어서 고르는 중 — on: 처음 누른 줄이 바뀐 상태(지나가는 줄을 모두 이 상태로), last: 마지막으로 지난 줄 */
+interface DragSelect {
+  on: boolean;
+  last: number;
+}
+
+/** 인용한 설교·연구 자료 목록에서 미리보기로 열리는 줄(과 묶음 칩) */
+const NOTE_ROW_SELECTOR = ".bible-verse-citing-item, .bible-verse-research-chip";
+/** 「이전·다음 노트」 단축키 표기 — 맥은 ⌥, 그 밖은 Alt */
+const STEP_KEYS = Platform.isMacOS ? "⌥↑ ⌥↓" : "Alt+↑ Alt+↓";
 
 /** 모달 내 뒤로가기 히스토리의 한 화면 — 미리보기 또는 검색 목록 (단어 검색이면 보던 필터도) */
 type NavState =
@@ -93,6 +134,15 @@ export class VerseInsertModal extends Modal {
   private researchOpen = new Set<string>();
   /** 미리보기 렌더링 생명주기 관리 (모달 닫힐 때 unload) */
   private previewComponent = new Component();
+  /** 지금 미리보기의 렌더 자식 — 다른 미리보기로 바뀌면 떼어 낸다(연쇄 미리보기에서 쌓이지 않게) */
+  private previewChild: Component | null = null;
+  /** ⌥↑↓로 옆 노트로 넘기는 중 — 뒤로가기 기록을 쌓지 않고 지금 미리보기를 바꿔 끼운다 */
+  private stepping = false;
+  /** 절 목록 끌어서 고르기 · ⇧+클릭 범위의 기준 줄(마지막으로 누른 줄, 목록을 다시 그리면 -1) */
+  private dragSelect: DragSelect | null = null;
+  private selectAnchor = -1;
+  /** 지금 목록(참조·단어 검색 결과)을 만든 검색어 — 「최근」에 남길 때 쓴다(입력창은 그새 바뀌었을 수 있다) */
+  private resultQuery = "";
   private previewOpen = false;
   /** 현재 열려 있는 미리보기 (뒤로가기 히스토리 push용) */
   private currentPreview: PreviewOpts | null = null;
@@ -145,6 +195,7 @@ export class VerseInsertModal extends Modal {
     this.modalEl.addClass("bible-verse-modal");
     const { contentEl } = this;
     contentEl.empty();
+    this.setupResize();
 
     // 검색 입력 (+ 뒤로가기 버튼)
     const inputWrap = contentEl.createDiv({ cls: "bible-verse-input-wrap" });
@@ -180,6 +231,9 @@ export class VerseInsertModal extends Modal {
     this.listEl = mainEl.createDiv({ cls: "bible-verse-list" });
     this.listEl.tabIndex = -1;
     this.listEl.addEventListener("keydown", (e) => this.onListKeydown(e));
+    // 줄 고르기는 mousedown에서 — 끌어서 여러 줄을 한 번에 고르기 위해(체크박스의 click은 줄마다 막아 둔다)
+    this.listEl.addEventListener("mousedown", (e) => this.onListMouseDown(e));
+    this.listEl.addEventListener("mouseover", (e) => this.onListMouseOver(e));
 
     // 컨텍스트: 관련구절 칩 + 주석 + 연구 자료 + 인용한 설교
     this.contextEl = mainEl.createDiv({ cls: "bible-verse-context" });
@@ -192,7 +246,7 @@ export class VerseInsertModal extends Modal {
     const footer = contentEl.createDiv({ cls: "bible-verse-footer" });
     footer.createDiv({
       cls: "bible-verse-hints",
-      text: "Enter 삽입 · ↓ 목록 · Space 선택 · Cmd+Enter 한 절(유지) · Tab 역본 · Cmd+Shift+C 복사 · 뒤로가기(⌘[) 이전 화면",
+      text: "Enter 삽입 · ↓ 목록 · Space 선택 · ⇧클릭·끌기 여러 절 · Cmd+Enter 한 절(유지) · Tab 역본 · Cmd+Shift+C 복사 · 뒤로가기(⌘[) 이전 화면",
     });
     const btnGroup = footer.createDiv({ cls: "bible-verse-btn-group" });
     this.footerBackBtnEl = btnGroup.createEl("button", { text: "← 뒤로" });
@@ -211,6 +265,12 @@ export class VerseInsertModal extends Modal {
     // 키 바인딩 (Scope)
     this.scope.register([], "Enter", (e) => {
       e.preventDefault();
+      // 빈 화면의 「최근」 칩에 포커스가 있으면 그 검색을 다시 연다
+      const active = this.contentEl.ownerDocument.activeElement;
+      if (active instanceof HTMLElement && active.closest(".bible-verse-recent")) {
+        active.click();
+        return;
+      }
       this.insertSelected(true);
     });
     this.scope.register(["Mod"], "Enter", (e) => {
@@ -237,6 +297,15 @@ export class VerseInsertModal extends Modal {
       e.preventDefault();
       this.moveHighlight(-1);
     });
+    // 인용한 설교·연구 자료의 이전·다음 노트를 미리보기로 (미리보기가 닫혀 있으면 첫 노트부터)
+    this.scope.register(["Alt"], "ArrowDown", (e) => {
+      e.preventDefault();
+      this.stepNote(1);
+    });
+    this.scope.register(["Alt"], "ArrowUp", (e) => {
+      e.preventDefault();
+      this.stepNote(-1);
+    });
     // Esc는 onEscapeKey, 마우스 뒤로가기는 onHistoryBack (아래) — 옵시디언 모달이 직접 부른다
     // 옵시디언 탐색 뒤로가기 단축키를 모달 내 뒤로가기로 흡수
     this.scope.register(["Mod"], "[", (e) => {
@@ -262,8 +331,105 @@ export class VerseInsertModal extends Modal {
 
   onClose() {
     if (this.debounceTimer !== null) window.clearTimeout(this.debounceTimer);
+    this.endDragSelect(false);
+    // 닫기 직전에 보던 것을 적어 둔다 — 실수로 닫거나 [열기]로 닫혀도 빈 화면에서 이어 갈 수 있게
+    this.rememberCurrent();
+    this.plugin.resumePoint = this.resumeFromCurrent();
     this.previewComponent.unload();
     this.contentEl.empty();
+  }
+
+  // ── 창 크기 (가장자리를 끌어 조절, 설정에 기억) ─────────────
+
+  private savedSize(): ModalSize {
+    return sanitizeModalSize(this.plugin.settings.modalWidth, this.plugin.settings.modalHeight);
+  }
+
+  /** 저장한 크기를 창에 입힌다 — 화면보다 크지 않게 맞추는 일은 styles.css(96vw · 90vh)가 한다 */
+  private applySize(size: ModalSize) {
+    const el = this.modalEl;
+    el.toggleClass("is-sized-w", size.width > 0);
+    el.toggleClass("is-sized-h", size.height > 0);
+    if (size.width > 0) el.style.setProperty("--bv-modal-w", `${size.width}px`);
+    else el.style.removeProperty("--bv-modal-w");
+    if (size.height > 0) el.style.setProperty("--bv-modal-h", `${size.height}px`);
+    else el.style.removeProperty("--bv-modal-h");
+  }
+
+  /** 좌우·아래 가장자리와 오른쪽 아래 모서리에 끌개를 단다 (휴대폰·태블릿은 창이 화면에 맞춰지므로 뺀다) */
+  private setupResize() {
+    if (Platform.isMobile) return;
+    this.applySize(this.savedSize());
+    const edges: Array<[ResizeEdge, string]> = [
+      ["w", "끌어서 폭 조절 · 두 번 누르면 기본 크기"],
+      ["e", "끌어서 폭 조절 · 두 번 누르면 기본 크기"],
+      ["s", "끌어서 높이 조절 · 두 번 누르면 기본 크기"],
+      ["se", "끌어서 창 크기 조절 · 두 번 누르면 기본 크기"],
+    ];
+    for (const [edge, title] of edges) {
+      const grip = this.modalEl.createDiv({ cls: `bible-verse-resize is-${edge}` });
+      grip.title = title;
+      grip.addEventListener("pointerdown", (e) => this.startResize(e, edge, grip));
+      grip.addEventListener("dblclick", () => {
+        this.applySize({ width: 0, height: 0 });
+        void this.saveSize({ width: 0, height: 0 });
+      });
+    }
+  }
+
+  private startResize(e: PointerEvent, edge: ResizeEdge, grip: HTMLElement) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const win = this.modalEl.win;
+    const rect = this.modalEl.getBoundingClientRect();
+    const start = {
+      left: rect.left,
+      top: rect.top,
+      width: rect.width,
+      height: rect.height,
+      size: this.savedSize(),
+    };
+    let size = start.size;
+    // 끌개의 어디를 잡았든 창 가장자리를 잡은 것으로 친다 — 잡는 순간 창이 몇 px 튀지 않게
+    const offsetX = (edge === "w" ? rect.left : rect.right) - e.clientX;
+    const offsetY = rect.bottom - e.clientY;
+    grip.setPointerCapture(e.pointerId);
+    this.modalEl.addClass("is-resizing");
+    const onMove = (ev: PointerEvent) => {
+      size = dragModalSize(
+        start,
+        edge,
+        ev.clientX + offsetX,
+        ev.clientY + offsetY,
+        win.innerWidth,
+        win.innerHeight,
+      );
+      // 미리보기 중에는 창이 이미 넓어져 있다 — 보이는 것보다 좁게 저장되지 않게 한다
+      if (this.previewOpen && edge !== "s") {
+        const floor = Math.min(MODAL_EXPANDED_WIDTH, Math.round(win.innerWidth * 0.96));
+        size = { ...size, width: Math.max(size.width, floor) };
+      }
+      this.applySize(size);
+    };
+    const onUp = () => {
+      grip.removeEventListener("pointermove", onMove);
+      grip.removeEventListener("pointerup", onUp);
+      grip.removeEventListener("pointercancel", onUp);
+      this.modalEl.removeClass("is-resizing");
+      void this.saveSize(size);
+    };
+    grip.addEventListener("pointermove", onMove);
+    grip.addEventListener("pointerup", onUp);
+    grip.addEventListener("pointercancel", onUp);
+  }
+
+  private async saveSize(size: ModalSize) {
+    const s = this.plugin.settings;
+    if (s.modalWidth === size.width && s.modalHeight === size.height) return;
+    s.modalWidth = size.width;
+    s.modalHeight = size.height;
+    await this.plugin.persist();
   }
 
   /**
@@ -405,6 +571,7 @@ export class VerseInsertModal extends Modal {
     this.ref = parsed.ref;
     this.loaded = outcome.result;
     this.keywordHits = null;
+    this.resultQuery = query;
     this.selected = new Set(outcome.result.verses.map((v) => v.linkTarget));
     this.highlight = -1;
     const versePaths = outcome.result.verses.map((v) => v.path ?? "");
@@ -491,6 +658,7 @@ export class VerseInsertModal extends Modal {
     const outcome = searchVerses(index.entries, query, { versions });
 
     this.keywordHits = outcome.hits;
+    this.resultQuery = query;
     this.keywordExactTotal = outcome.exactTotal;
     this.keywordPartialTotal = outcome.partialTotal;
     // 새 검색어는 필터 없이 시작 — 역본 전환·뒤로가기로 같은 검색어를 다시 찾을 때만 이어 쓴다
@@ -539,12 +707,118 @@ export class VerseInsertModal extends Modal {
       "muted",
     );
     this.clearResults();
+    this.renderRecents();
     this.renderVersionBar();
     this.updateInsertButton();
   }
 
+  // ── 빈 화면: 이어 보기 · 최근 찾은 구절 ─────────────────
+
+  /**
+   * 빈 화면에 「이어 보기」(창을 닫을 때 보던 미리보기)와 「최근」(삽입·복사했거나 결과를 본 채 닫은 검색) 칩.
+   * 누르면 다시 치지 않고 그 검색으로 간다. 기록이 없으면 아무것도 그리지 않는다.
+   */
+  private renderRecents() {
+    const recents = this.plugin.recentSearches();
+    const resume = this.validResume();
+    if (recents.length === 0 && !resume) return;
+    const wrap = this.listEl.createDiv({ cls: "bible-verse-recent" });
+    // ← → 로 칩 사이를 옮긴다 (↑ ↓ 는 창의 단축키가 moveRecentFocus로 넘긴다)
+    wrap.addEventListener("keydown", (e) => {
+      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+      e.preventDefault();
+      e.stopPropagation();
+      this.moveRecentFocus(e.key === "ArrowRight" ? 1 : -1);
+    });
+
+    if (resume) {
+      const row = wrap.createDiv({ cls: "bible-verse-recent-row" });
+      row.createSpan({ cls: "bible-verse-context-label", text: "이어 보기" });
+      const btn = row.createEl("button", {
+        cls: "bible-verse-chip is-note bible-verse-recent-chip",
+        text: `↩ ${resume.label}`,
+      });
+      btn.title = "창을 닫을 때 보던 미리보기로 돌아갑니다";
+      btn.addEventListener("click", () => void this.resumePreview(resume));
+    }
+
+    if (recents.length === 0) return;
+    const row = wrap.createDiv({ cls: "bible-verse-recent-row" });
+    row.createSpan({ cls: "bible-verse-context-label", text: "최근" });
+    for (const r of recents) {
+      const btn = row.createEl("button", {
+        cls: `bible-verse-chip bible-verse-recent-chip${r.keyword ? " is-keyword" : ""}`,
+        text: r.label,
+      });
+      btn.title = r.keyword ? `"${r.query}" 본문 검색 다시 하기` : `${r.label} 다시 찾기`;
+      btn.addEventListener("click", () => {
+        this.inputEl.value = r.query;
+        void this.runSearch();
+        this.inputEl.focus();
+      });
+    }
+    const clearBtn = row.createEl("button", { cls: "bible-verse-chip is-toggle", text: "기록 지우기" });
+    clearBtn.title = "최근 찾은 구절 기록을 지웁니다 (노트는 바뀌지 않습니다)";
+    clearBtn.addEventListener("click", () => {
+      this.plugin.clearRecentSearches();
+      this.renderEmptyState();
+      this.inputEl.focus();
+    });
+  }
+
+  /** 빈 화면에서 ↓ ↑ — 입력창 ↔ 「최근」 칩 사이를 옮긴다 */
+  private moveRecentFocus(dir: 1 | -1) {
+    const chips = Array.from(this.listEl.querySelectorAll<HTMLElement>(".bible-verse-recent button"));
+    if (chips.length === 0) return;
+    const idx = chips.indexOf(this.contentEl.ownerDocument.activeElement as HTMLElement);
+    const next = idx + dir;
+    if (next < 0) {
+      this.inputEl.focus();
+      return;
+    }
+    chips[Math.min(next, chips.length - 1)].focus();
+  }
+
+  /** 이어 볼 미리보기 — 그새 노트가 없어졌으면 없음 */
+  private validResume(): ResumePoint | null {
+    const point = this.plugin.resumePoint;
+    if (!point) return null;
+    return this.app.vault.getAbstractFileByPath(point.opts.file.path) instanceof TFile ? point : null;
+  }
+
+  /** 「이어 보기」 — 그때의 검색을 다시 하고, 보던 미리보기를 연다 */
+  private async resumePreview(point: ResumePoint) {
+    this.inputEl.value = point.query;
+    this.inputEl.focus();
+    await this.runSearch();
+    // 그새 다른 것을 쳤거나 검색이 실패했으면 미리보기는 열지 않는다
+    if (this.inputEl.value !== point.query || (!this.loaded && !this.keywordHits)) return;
+    void this.openPreview(point.opts);
+  }
+
+  /** 닫을 때 적어 둘 「이어 보기」 — 미리보기 중이었으면 그것, 검색만 하다 닫았으면 지우고, 빈 화면이면 그대로 */
+  private resumeFromCurrent(): ResumePoint | null {
+    const opts = this.currentPreview;
+    if (!opts) return this.resultQuery ? null : this.plugin.resumePoint;
+    if (!this.resultQuery) return null;
+    const what = this.ref && !this.keywordHits ? formatReference(this.ref) : this.resultQuery;
+    return { query: this.resultQuery, label: `${what} › ${opts.title}`, opts };
+  }
+
+  /** 지금 결과를 「최근」에 남긴다 — 삽입·복사할 때와 창을 닫을 때 */
+  private rememberCurrent() {
+    const query = this.resultQuery;
+    if (!query) return;
+    if (this.keywordHits) {
+      if (this.keywordHits.length > 0) this.plugin.rememberSearch({ query, label: query, keyword: true });
+    } else if (this.ref && this.loaded && this.loaded.verses.length > 0) {
+      this.plugin.rememberSearch({ query, label: formatReference(this.ref) });
+    }
+  }
+
   /** 결과 영역(필터 막대·목록·컨텍스트)을 비운다 — 오류·빈 입력·인덱스 준비 중 */
   private clearResults() {
+    this.resultQuery = "";
     this.filterEl.empty();
     this.listEl.empty();
     this.contextEl.empty();
@@ -595,13 +869,15 @@ export class VerseInsertModal extends Modal {
   }
 
   private renderList() {
+    this.selectAnchor = -1; // 줄 번호가 바뀔 수 있다 — ⇧+클릭의 기준 줄을 잊는다
     this.renderFilterBar(); // 참조 모드에서는 비운다
     if (this.keywordHits) {
       this.renderKeywordList();
       return;
     }
-    this.listEl.empty();
+    // 불러온 절이 없으면 손대지 않는다 — 빈 화면의 「최근」 칩·오류 안내를 지우지 않게
     if (!this.loaded) return;
+    this.listEl.empty();
     this.renderVersionBar(); // 불러온 절 기준 is-empty 갱신
     const multiChapter = this.loaded.verses.some(
       (v) => v.chapter !== this.loaded!.verses[0].chapter,
@@ -615,14 +891,14 @@ export class VerseInsertModal extends Modal {
         }`,
       });
 
+      row.dataset.idx = String(idx);
+
       const checkbox = row.createEl("input", { type: "checkbox" });
       checkbox.checked = this.selected.has(verse.linkTarget) && !!text;
       checkbox.disabled = !text;
       checkbox.tabIndex = -1;
-      checkbox.addEventListener("click", (e) => {
-        e.stopPropagation();
-        this.toggleVerse(verse.linkTarget);
-      });
+      // 고르기는 목록의 mousedown이 한다(onListMouseDown) — click이 한 번 더 뒤집지 않게 막는다
+      checkbox.addEventListener("click", (e) => e.preventDefault());
 
       row.createSpan({
         cls: "bible-verse-num",
@@ -634,11 +910,6 @@ export class VerseInsertModal extends Modal {
       });
 
       this.registerHover(row, verse.linkTarget);
-      row.addEventListener("click", () => {
-        if (!text) return;
-        this.highlight = idx;
-        this.toggleVerse(verse.linkTarget);
-      });
     });
     this.updateInsertButton();
   }
@@ -875,15 +1146,14 @@ export class VerseInsertModal extends Modal {
       }`,
     });
     this.keywordRows[idx] = row;
+    row.dataset.idx = String(idx);
 
     const checkbox = row.createEl("input", { type: "checkbox" });
     checkbox.checked = this.selected.has(entry.linkTarget) && !!currentText;
     checkbox.disabled = !currentText;
     checkbox.tabIndex = -1;
-    checkbox.addEventListener("click", (e) => {
-      e.stopPropagation();
-      this.toggleVerse(entry.linkTarget);
-    });
+    // 고르기는 목록의 mousedown이 한다(onListMouseDown) — click이 한 번 더 뒤집지 않게 막는다
+    checkbox.addEventListener("click", (e) => e.preventDefault());
     this.keywordChecks.set(entry.linkTarget, checkbox);
 
     row.createSpan({
@@ -905,11 +1175,106 @@ export class VerseInsertModal extends Modal {
     }
 
     this.registerHover(row, entry.linkTarget);
-    row.addEventListener("click", () => {
-      if (!currentText) return;
+  }
+
+  // ── 절 고르기: 클릭 · ⇧+클릭(사이 모두) · 끌어서 여러 줄 ──────
+
+  /** 지금 목록의 idx번째 절 (단어 검색이면 필터를 거친 순서) */
+  private listVerse(idx: number): { linkTarget: string; texts: Partial<Record<Version, string>> } | undefined {
+    return this.keywordHits ? this.keywordView[idx]?.entry : this.loaded?.verses[idx];
+  }
+
+  /** idx번째 줄의 화면 요소 — 아직 그리지 않은 줄(청크)은 null */
+  private listRow(idx: number): HTMLElement | null {
+    if (this.keywordHits) return this.keywordRows[idx] ?? null;
+    const el = this.listEl.children[idx];
+    return el instanceof HTMLElement ? el : null;
+  }
+
+  private rowIndexOf(target: EventTarget | null): number {
+    const row = target instanceof HTMLElement ? target.closest<HTMLElement>(".bible-verse-row") : null;
+    const idx = row?.dataset.idx;
+    return idx === undefined ? -1 : Number(idx);
+  }
+
+  /** 줄 하나를 고르거나 푼다 — 본문 없는 줄은 건드리지 않고, 화면은 그 줄의 체크박스만 고친다 */
+  private setRowSelected(idx: number, on: boolean) {
+    const verse = this.listVerse(idx);
+    if (!verse || !verse.texts[this.version]) return;
+    if (on) this.selected.add(verse.linkTarget);
+    else this.selected.delete(verse.linkTarget);
+    const check = this.listRow(idx)?.querySelector<HTMLInputElement>('input[type="checkbox"]');
+    if (check) check.checked = on;
+  }
+
+  private setRangeSelected(from: number, to: number, on: boolean) {
+    for (let i = Math.min(from, to); i <= Math.max(from, to); i++) this.setRowSelected(i, on);
+  }
+
+  /** 하이라이트 줄 옮기기 — 다시 그리지 않고 표시만 */
+  private setHighlight(idx: number) {
+    if (this.keywordHits) {
       this.setKeywordHighlight(idx);
-      this.toggleVerse(entry.linkTarget);
-    });
+      return;
+    }
+    if (this.highlight >= 0) this.listRow(this.highlight)?.removeClass("is-highlighted");
+    this.highlight = idx;
+    if (idx >= 0) this.listRow(idx)?.addClass("is-highlighted");
+  }
+
+  /**
+   * 줄을 누르면 고르기/풀기, ⇧를 누른 채면 마지막으로 누른 줄부터 여기까지를 그 줄과 같은 상태로.
+   * 누른 채 끌면(onListMouseOver) 지나가는 줄이 모두 처음 누른 줄과 같은 상태가 된다.
+   */
+  private onListMouseDown(e: MouseEvent) {
+    if (e.button !== 0) return;
+    const idx = this.rowIndexOf(e.target);
+    const verse = idx >= 0 ? this.listVerse(idx) : undefined;
+    if (!verse || !verse.texts[this.version]) return;
+    e.preventDefault(); // 끄는 동안 글자가 선택되지 않게 — 포커스는 직접 옮긴다(Space·Cmd+A가 목록에서 듣는다)
+    this.listEl.focus();
+
+    let on: boolean;
+    const anchor = e.shiftKey ? this.listVerse(this.selectAnchor) : undefined;
+    if (anchor) {
+      on = this.selected.has(anchor.linkTarget);
+      this.setRangeSelected(this.selectAnchor, idx, on);
+    } else {
+      on = !this.selected.has(verse.linkTarget);
+      this.setRowSelected(idx, on);
+      this.selectAnchor = idx;
+    }
+    this.setHighlight(idx);
+    this.updateInsertButton();
+    this.dragSelect = { on, last: idx };
+    this.modalEl.win.addEventListener("mouseup", this.onDragMouseUp, true);
+  }
+
+  private onListMouseOver(e: MouseEvent) {
+    const drag = this.dragSelect;
+    if (!drag) return;
+    if ((e.buttons & 1) === 0) {
+      this.endDragSelect(true); // 창 밖에서 단추를 놓았다
+      return;
+    }
+    const idx = this.rowIndexOf(e.target);
+    if (idx < 0 || idx === drag.last) return;
+    this.setRangeSelected(drag.last, idx, drag.on);
+    drag.last = idx;
+    this.setHighlight(idx);
+    this.updateInsertButton();
+  }
+
+  private onDragMouseUp = () => this.endDragSelect(true);
+
+  /** 고르기 끝 — 고른 수(선택 N 칩)와 하이라이트 절의 관련구절·인용한 설교를 한 번만 다시 그린다 */
+  private endDragSelect(refresh: boolean) {
+    if (!this.dragSelect) return;
+    this.dragSelect = null;
+    this.modalEl.win.removeEventListener("mouseup", this.onDragMouseUp, true);
+    if (!refresh) return;
+    if (this.keywordHits) this.renderFilterBar();
+    this.renderContext();
   }
 
   /** 키워드 모드 하이라이트 이동 — 전체 재렌더링 없이 클래스만 갱신 */
@@ -987,10 +1352,15 @@ export class VerseInsertModal extends Modal {
     const closeBtn = actions.createEl("button", { text: "✕" });
     closeBtn.addEventListener("click", () => this.closePreview());
 
+    // 앞 미리보기의 렌더 자식은 떼어 낸다 — 링크를 따라가며 여러 노트를 봐도 쌓이지 않게
+    if (this.previewChild) this.previewComponent.removeChild(this.previewChild);
+    const child = (this.previewChild = this.previewComponent.addChild(new Component()));
+
     let md = stripFrontmatter(await this.app.vault.cachedRead(file));
+    if (this.currentPreview !== opts) return;
     if (heading) md = extractHeadingSection(md, heading);
 
-    await MarkdownRenderer.render(this.app, md, body, file.path, this.previewComponent);
+    await MarkdownRenderer.render(this.app, md, body, file.path, child);
     // 렌더 중 다른 미리보기가 시작됐으면(칩 연타·뒤로가기) 이 body는 이미 분리된 상태
     if (this.currentPreview !== opts) return;
 
@@ -1012,11 +1382,18 @@ export class VerseInsertModal extends Modal {
       const linkpath = href.split("#")[0];
       const target = this.app.metadataCache.getFirstLinkpathDest(linkpath, file.path);
       if (!target) return;
+      // ⌘/Ctrl+클릭 = 미리보기를 거치지 않고 새 탭으로 (소제목 링크면 그 자리로)
+      if ((e as MouseEvent).metaKey || (e as MouseEvent).ctrlKey) {
+        void this.app.workspace.openLinkText(href, file.path, true);
+        this.close();
+        return;
+      }
       const ref = parseLinkTarget(target.basename);
       void this.openPreview({
         file: target,
         title: ref ? formatReference(ref) : target.basename,
         searchInput: ref ? `${ref.abbrev}${ref.chapter}:${ref.verseStart}` : undefined,
+        rowPath: opts.rowPath,
       });
     });
   }
@@ -1028,6 +1405,10 @@ export class VerseInsertModal extends Modal {
     this.previewOpen = false;
     this.currentPreview = null;
     this.citeCurrent = null;
+    if (this.previewChild) {
+      this.previewComponent.removeChild(this.previewChild);
+      this.previewChild = null;
+    }
     this.syncCitingActive();
   }
 
@@ -1159,7 +1540,65 @@ export class VerseInsertModal extends Modal {
   private previewCitation(path: string, verse: VerseData) {
     const file = this.app.vault.getAbstractFileByPath(path);
     if (!(file instanceof TFile)) return;
-    void this.openPreview({ file, title: file.basename, highlightPaths: this.highlightPathsFor(verse) });
+    // ⌥↑↓로 옆 노트로 넘길 때는 지금 미리보기를 바꿔 끼운다 — 따라 들어간 링크 기록도 걷어, Esc 한 번에 목록으로
+    const replace = this.stepping && this.previewOpen;
+    if (replace) {
+      while (this.navStack[this.navStack.length - 1]?.kind === "preview") this.navStack.pop();
+      this.updateBackButton();
+    }
+    void this.openPreview(
+      { file, title: file.basename, highlightPaths: this.highlightPathsFor(verse), rowPath: path },
+      replace,
+    );
+  }
+
+  /** 줄·칩 클릭 — 미리보기, ⌘/Ctrl+클릭이면 새 탭으로 바로 */
+  private onNoteClick(e: MouseEvent, path: string, verse: VerseData) {
+    if (e.metaKey || e.ctrlKey) {
+      void this.app.workspace.openLinkText(path, "", true);
+      this.close();
+      return;
+    }
+    this.previewCitation(path, verse);
+  }
+
+  /**
+   * 인용한 설교·연구 자료의 이전·다음 노트를 미리보기로 (⌥↑ ⌥↓) — 마우스를 왼쪽 목록으로 옮기지 않고
+   * 여러 설교를 차례로 훑는다. 미리보기가 닫혀 있으면 첫(마지막) 노트부터, 목록 끝에서는 멈춘다.
+   * [더보기]로 접힌 줄은 펼친 뒤에 닿는다.
+   */
+  private stepNote(dir: 1 | -1) {
+    const rows = Array.from(this.contextEl.querySelectorAll<HTMLElement>(NOTE_ROW_SELECTOR));
+    if (rows.length === 0) return;
+    const current = this.currentPreview?.rowPath;
+    const idx = current ? rows.findIndex((r) => r.dataset.path === current) : -1;
+    const next = idx < 0 ? (dir > 0 ? 0 : rows.length - 1) : idx + dir;
+    if (next < 0 || next >= rows.length) return;
+    this.stepping = true;
+    try {
+      rows[next].click();
+    } finally {
+      this.stepping = false;
+    }
+    rows[next].scrollIntoView({ block: "nearest" });
+  }
+
+  /**
+   * 넘겨 볼 노트(줄·펼친 칩)가 둘 이상이면 첫 목록 머리줄 오른쪽에 단축키 안내를 한 번만 단다.
+   * 목록을 다시 그릴 때마다(더보기·묶음 펼침) 불러 맞춘다.
+   */
+  private renderStepHint() {
+    if (Platform.isMobile) return;
+    const existing = this.contextEl.querySelector(".bible-verse-citing-hint");
+    const enough = this.contextEl.querySelectorAll(NOTE_ROW_SELECTOR).length >= 2;
+    if (existing || !enough) {
+      if (existing && !enough) existing.remove();
+      return;
+    }
+    const head = this.contextEl.querySelector<HTMLElement>(".bible-verse-citing-head");
+    if (!head) return;
+    const hint = head.createSpan({ cls: "bible-verse-citing-hint", text: `${STEP_KEYS} 넘겨 보기` });
+    hint.title = "미리보기를 연 채 이전·다음 노트로 넘깁니다 · ⌘/Ctrl+클릭은 새 탭으로 열기";
   }
 
   /**
@@ -1249,7 +1688,7 @@ export class VerseInsertModal extends Modal {
             chip.title = c.path;
             chip.tabIndex = -1;
             this.registerHover(chip, c.path);
-            chip.addEventListener("click", () => this.previewCitation(c.path, verse));
+            chip.addEventListener("click", (e) => this.onNoteClick(e, c.path, verse));
           }
         }
       }
@@ -1266,6 +1705,7 @@ export class VerseInsertModal extends Modal {
           fill();
         });
       }
+      this.renderStepHint();
     };
     fill();
   }
@@ -1325,6 +1765,7 @@ export class VerseInsertModal extends Modal {
           fill();
         });
       }
+      this.renderStepHint();
     };
     fill();
   }
@@ -1355,7 +1796,7 @@ export class VerseInsertModal extends Modal {
     if (it.meta.tag) title.createSpan({ cls: "bible-verse-citing-tag", text: it.meta.tag });
     row.createSpan({ cls: "bible-verse-citing-passage", text: it.meta.passage ?? "" });
     this.registerHover(row, it.path);
-    row.addEventListener("click", () => this.previewCitation(it.path, verse));
+    row.addEventListener("click", (e) => this.onNoteClick(e, it.path, verse));
   }
 
   /**
@@ -1409,9 +1850,12 @@ export class VerseInsertModal extends Modal {
 
   /** 미리보기 중인 설교·연구 자료 줄(과 묶음 칩) 표시 — 미리보기가 바뀌거나 닫히면 따라간다 */
   private syncCitingActive() {
-    const open = this.currentPreview?.file.path;
+    // 미리보기 안의 링크를 따라가도 처음 누른 줄에 표시가 남는다
+    const open = this.currentPreview
+      ? (this.currentPreview.rowPath ?? this.currentPreview.file.path)
+      : undefined;
     this.contextEl
-      .querySelectorAll<HTMLElement>(".bible-verse-citing-item, .bible-verse-research-chip")
+      .querySelectorAll<HTMLElement>(NOTE_ROW_SELECTOR)
       .forEach((row) => row.toggleClass("is-active", row.dataset.path === open));
   }
 
@@ -1506,7 +1950,10 @@ export class VerseInsertModal extends Modal {
 
   private moveHighlight(dir: 1 | -1) {
     const count = this.keywordHits ? this.keywordView.length : (this.loaded?.verses.length ?? 0);
-    if (count === 0) return;
+    if (count === 0) {
+      this.moveRecentFocus(dir); // 빈 화면 — 「최근」 칩으로
+      return;
+    }
     const next = this.highlight + dir;
     if (next < 0) {
       this.focusInput();
@@ -1650,6 +2097,7 @@ export class VerseInsertModal extends Modal {
       }
       const block = this.formatKeywordBlock(entries, "insert");
       if (!insertBlock(this.app, block, editor)) return;
+      this.rememberCurrent();
       if (close) this.close();
       return;
     }
@@ -1671,6 +2119,7 @@ export class VerseInsertModal extends Modal {
       verseNewline: this.plugin.settings.verseNewline,
     });
     if (!insertBlock(this.app, block, editor)) return;
+    this.rememberCurrent();
     if (close) this.close();
   }
 
@@ -1683,6 +2132,7 @@ export class VerseInsertModal extends Modal {
         return;
       }
       await navigator.clipboard.writeText(this.formatKeywordBlock(entries, "plain"));
+      this.rememberCurrent();
       new Notice("클립보드에 복사됨 (플레인 텍스트)");
       return;
     }
@@ -1702,6 +2152,7 @@ export class VerseInsertModal extends Modal {
       wholeChapter,
     });
     await navigator.clipboard.writeText(text);
+    this.rememberCurrent();
     new Notice("클립보드에 복사됨 (플레인 텍스트)");
   }
 
@@ -1719,6 +2170,7 @@ export class VerseInsertModal extends Modal {
       }
       const block = this.formatKeywordBlock([entry], "insert");
       if (!insertBlock(this.app, block, editor)) return;
+      this.rememberCurrent();
       new Notice(`${entry.bookName} ${entry.chapter}:${entry.verse} 삽입됨 (${this.version})`);
       this.focusInput();
       return;
@@ -1741,6 +2193,7 @@ export class VerseInsertModal extends Modal {
       verseNewline: this.plugin.settings.verseNewline,
     });
     if (!insertBlock(this.app, block, editor)) return;
+    this.rememberCurrent();
     new Notice(`${this.ref.bookName} ${verse.chapter}:${verse.verse} 삽입됨 (${this.version})`);
     this.focusInput();
   }

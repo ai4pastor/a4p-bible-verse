@@ -27,6 +27,9 @@ function v1Settings(paths: Partial<BibleVerseSettings>): BibleVerseSettings {
     researchPath: "",
     keywordSearchScope: "current",
     enableKeywordSearch: true,
+    // 0.16에 생긴 키 — 옛 data.json에는 없고 로드 때 기본값(0 = 기본 크기)으로 채워진다
+    modalWidth: 0,
+    modalHeight: 0,
     ...paths,
   };
 }

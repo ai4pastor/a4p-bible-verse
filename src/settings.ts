@@ -4,6 +4,12 @@ import { AddVersionModal } from "./add-version-modal";
 import { QuoteTitleScan } from "./bible-data";
 import { confirmModal } from "./confirm-modal";
 import { FolderSuggest } from "./folder-suggest";
+import {
+  MODAL_SIZE_PRESETS,
+  describeModalSize,
+  matchModalPreset,
+  sanitizeModalSize,
+} from "./modal-size";
 import { normalizeFolderPath } from "./paths";
 import { InsertFormat, Version } from "./types";
 import {
@@ -60,6 +66,12 @@ export interface BibleVerseSettings {
    * 로드·메모리 사용이 전혀 일어나지 않는다. 장절 참조 검색·자동완성·삽입은 영향 없음.
    */
   enableKeywordSearch: boolean;
+  /**
+   * 성경 구절 창 크기(px) — 창 가장자리를 끌거나 설정에서 고른다. 폭 0 = 기본 폭, 높이 0 = 내용에 맞춤.
+   * 창을 열 때 그 화면 크기 안으로 맞춘다(modal-size.ts). 휴대폰·태블릿에서는 쓰지 않는다.
+   */
+  modalWidth: number;
+  modalHeight: number;
 }
 
 export const DEFAULT_SETTINGS: BibleVerseSettings = {
@@ -80,6 +92,8 @@ export const DEFAULT_SETTINGS: BibleVerseSettings = {
   researchPath: "",
   keywordSearchScope: "current",
   enableKeywordSearch: true,
+  modalWidth: 0,
+  modalHeight: 0,
 };
 
 type StatusKind = "ok" | "warn";
@@ -273,6 +287,8 @@ export class BibleVerseSettingTab extends PluginSettingTab {
       validate: () => this.plugin.bibleData.validateSermonFolder(),
     });
 
+    this.renderModalSizeSetting(containerEl);
+
     new Setting(containerEl).setName("병렬 삽입 (이중 역본)").setHeading();
 
     new Setting(containerEl)
@@ -330,6 +346,32 @@ export class BibleVerseSettingTab extends PluginSettingTab {
   }
 
   // ── 역본 섹션 ───────────────────────────────────────────
+
+  /**
+   * 성경 구절 창 크기 — 프리셋을 고르거나, 창 가장자리를 끌어 정한 크기를 보여 준다.
+   * 끌어서 정한 크기(프리셋과 다른 값)는 「직접 조절한 크기」 항목으로 나타난다.
+   */
+  private renderModalSizeSetting(containerEl: HTMLElement) {
+    const size = sanitizeModalSize(this.plugin.settings.modalWidth, this.plugin.settings.modalHeight);
+    const preset = matchModalPreset(size);
+    new Setting(containerEl)
+      .setName("성경 구절 창 크기")
+      .setDesc(
+        "성경 구절 검색·삽입 창을 처음 열 때의 크기입니다. 창의 좌우·아래 가장자리나 오른쪽 아래 모서리를 끌어서도 바꿀 수 있고(바꾼 크기는 기억합니다), 모서리를 두 번 누르면 기본 크기로 돌아갑니다. 화면보다 크게 열리지는 않습니다. 휴대폰·태블릿에서는 쓰지 않습니다.",
+      )
+      .addDropdown((drop) => {
+        for (const p of MODAL_SIZE_PRESETS) drop.addOption(p.id, p.label);
+        if (!preset) drop.addOption("custom", `직접 조절한 크기 (${describeModalSize(size)})`);
+        drop.setValue(preset ?? "custom").onChange(async (value) => {
+          const next = MODAL_SIZE_PRESETS.find((p) => p.id === value);
+          if (!next) return; // 「직접 조절한 크기」를 다시 고름 — 그대로
+          this.plugin.settings.modalWidth = next.size.width;
+          this.plugin.settings.modalHeight = next.size.height;
+          await this.plugin.persist();
+          this.display(); // 「직접 조절한 크기」 항목 정리
+        });
+      });
+  }
 
   private renderVersionSection(containerEl: HTMLElement) {
     const s = this.plugin.settings;

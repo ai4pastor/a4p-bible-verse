@@ -572,6 +572,12 @@ export class SermonAtlasModal extends Modal {
       if (!href) return;
       const target = this.app.metadataCache.getFirstLinkpathDest(href.split("#")[0], p.file.path);
       if (!target || target.extension !== "md") return;
+      // ⌘/Ctrl+클릭 = 미리보기를 거치지 않고 새 탭으로 (성경 구절 창과 같다)
+      if ((e as MouseEvent).metaKey || (e as MouseEvent).ctrlKey) {
+        this.close();
+        void this.app.workspace.openLinkText(href, p.file.path, "tab");
+        return;
+      }
       const ref = parseLinkTarget(target.basename);
       this.stack.push(p);
       if (this.stack.length > PREVIEW_STACK_MAX) this.stack.shift();

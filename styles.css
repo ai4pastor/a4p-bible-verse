@@ -14,6 +14,106 @@
   max-width: 1150px;
 }
 
+/* ── 창 크기 조절 — 가장자리를 끌어 정한 크기(--bv-modal-w · --bv-modal-h, modal.ts applySize) ──
+   화면보다 커지지 않게 96vw · 90vh에서 멈춘다(위 여백 6vh + 90vh). 숫자는 modal-size.ts와 같다 */
+.bible-verse-modal.is-sized-w {
+  width: min(96vw, var(--bv-modal-w));
+  max-width: none;
+}
+
+/* 미리보기가 열리면 정한 폭이 좁아도 기본 미리보기 폭(1150px)까지는 넓힌다 */
+.bible-verse-modal.is-sized-w.bible-verse-modal-expanded {
+  width: min(96vw, max(var(--bv-modal-w), 1150px));
+  max-width: none;
+}
+
+/* 높이를 정하면 창이 그 높이로 고정된다 — 검색할 때마다 창이 늘었다 줄었다 하지 않고, 남는 자리는 본문이 쓴다 */
+.bible-verse-modal.is-sized-h {
+  height: min(90vh, var(--bv-modal-h));
+  max-height: 90vh;
+}
+
+.bible-verse-modal.is-sized-h .modal-content,
+.bible-verse-modal.is-sized-h .bible-verse-body {
+  flex: 1 1 auto;
+}
+
+.bible-verse-modal.is-sized-h .bible-verse-list,
+.bible-verse-modal.is-sized-h .bible-verse-preview.is-open {
+  max-height: none;
+}
+
+/* 끌개 — 좌우 가장자리(폭) · 아래 가장자리(높이) · 오른쪽 아래 모서리(둘 다) */
+.bible-verse-resize {
+  position: absolute;
+  z-index: 2;
+  touch-action: none;
+}
+
+.bible-verse-resize.is-w,
+.bible-verse-resize.is-e {
+  top: 48px; /* 오른쪽 위 닫기 단추를 가리지 않게 */
+  bottom: 18px;
+  width: 7px;
+  cursor: ew-resize;
+}
+
+.bible-verse-resize.is-w { left: 0; }
+.bible-verse-resize.is-e { right: 0; }
+
+.bible-verse-resize.is-s {
+  left: 18px;
+  right: 18px;
+  bottom: 0;
+  height: 7px;
+  cursor: ns-resize;
+}
+
+.bible-verse-resize.is-se {
+  right: 0;
+  bottom: 0;
+  width: 18px;
+  height: 18px;
+  cursor: nwse-resize;
+}
+
+/* 모서리 표시 — 빗금 두 줄 */
+.bible-verse-resize.is-se::after {
+  content: "";
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  width: 9px;
+  height: 9px;
+  background: linear-gradient(
+    135deg,
+    transparent 0 42%,
+    var(--text-faint) 42% 54%,
+    transparent 54% 70%,
+    var(--text-faint) 70% 82%,
+    transparent 82%
+  );
+  opacity: 0.7;
+}
+
+.bible-verse-resize.is-w:hover,
+.bible-verse-resize.is-e:hover,
+.bible-verse-resize.is-s:hover,
+.bible-verse-modal.is-resizing .bible-verse-resize.is-w,
+.bible-verse-modal.is-resizing .bible-verse-resize.is-e,
+.bible-verse-modal.is-resizing .bible-verse-resize.is-s {
+  background: rgba(var(--interactive-accent-rgb, 128, 128, 128), 0.25);
+  background: color-mix(in srgb, var(--interactive-accent) 30%, transparent);
+}
+
+.bible-verse-resize.is-se:hover::after {
+  opacity: 1;
+}
+
+.bible-verse-modal.is-resizing {
+  user-select: none;
+}
+
 /* 모달이 최대 높이에 닿으면 절 목록(이미 스크롤 영역)이 줄어들어 자리를 내준다 — 장 전체 검색에서
    인용한 설교 칩 줄이 길어져도 아래 버튼 줄(삽입·복사)이 밀려나 가려지지 않게.
    .bible-verse-body는 이미 min-height: 0이라 내용 영역만 세로 flex로 바꾸면 된다 */
@@ -204,6 +304,40 @@
   cursor: pointer;
 }
 
+/* 미리보기 본문의 제목 크기 — 좁은 칸에서 본문과 너무 벌어지지 않게 (A4P WORD 허브 미리보기와 같은 비율).
+   테마가 제목을 rem·px로 크게 잡아도 본문 글자 크기를 기준으로 맞춘다. 성경 구절 창·설교 성경 지도 공용 */
+.bible-verse-preview .bible-verse-preview-body {
+  --h1-size: 1.28em;
+  --h2-size: 1.18em;
+  --h3-size: 1.1em;
+  --h4-size: 1.04em;
+  --h5-size: 1em;
+  --h6-size: 1em;
+  --heading-spacing: 1.4em;
+}
+
+.bible-verse-preview .bible-verse-preview-body h1 { font-size: 1.28em; }
+.bible-verse-preview .bible-verse-preview-body h2 { font-size: 1.18em; }
+.bible-verse-preview .bible-verse-preview-body h3 { font-size: 1.1em; }
+.bible-verse-preview .bible-verse-preview-body h4 { font-size: 1.04em; }
+.bible-verse-preview .bible-verse-preview-body h5,
+.bible-verse-preview .bible-verse-preview-body h6 { font-size: 1em; }
+
+.bible-verse-preview .bible-verse-preview-body h1,
+.bible-verse-preview .bible-verse-preview-body h2,
+.bible-verse-preview .bible-verse-preview-body h3,
+.bible-verse-preview .bible-verse-preview-body h4,
+.bible-verse-preview .bible-verse-preview-body h5,
+.bible-verse-preview .bible-verse-preview-body h6 {
+  margin: 1.3em 0 0.45em;
+  line-height: 1.4;
+}
+
+.bible-verse-preview .bible-verse-preview-body > :first-child,
+.bible-verse-preview .bible-verse-preview-body > div:first-child > :first-child {
+  margin-top: 0;
+}
+
 /* 인용한 설교 미리보기 — 검색한 구절을 가리키는 링크·블록 강조.
    --text-highlight-bg는 글자색 대비가 보장되지 않아 .bible-verse-match와 같은 액센트 쌍 사용 */
 .bible-verse-preview-body a.internal-link.bible-verse-cite,
@@ -327,6 +461,42 @@
   border: 1px solid var(--background-modifier-border);
   border-radius: var(--radius-s);
   padding: 0 4px;
+}
+
+/* 빈 화면 — 이어 보기 · 최근 찾은 구절 (누르면 다시 치지 않고 그 검색으로) */
+.bible-verse-recent {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--size-4-2) 0 var(--size-4-1);
+}
+
+.bible-verse-recent-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: var(--size-4-1) var(--size-4-2);
+}
+
+.bible-verse-recent-row .bible-verse-context-label {
+  width: 4.2em;
+  margin-right: 0;
+}
+
+.bible-verse-recent-chip {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 단어 검색은 따옴표로 구별 */
+.bible-verse-recent-chip.is-keyword::before { content: "“"; }
+.bible-verse-recent-chip.is-keyword::after { content: "”"; }
+
+.bible-verse-recent button:focus-visible {
+  box-shadow: 0 0 0 2px var(--interactive-accent);
 }
 
 .bible-verse-context {
@@ -494,6 +664,15 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 4px;
+}
+
+/* 넘겨 보기 단축키 안내 — 머리줄 오른쪽 끝 */
+.bible-verse-citing-hint {
+  margin-left: auto;
+  padding-left: var(--size-4-2);
+  font-size: var(--font-ui-smaller);
+  color: var(--text-faint);
+  white-space: nowrap;
 }
 
 .bible-verse-citing-list {
