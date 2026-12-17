@@ -838,8 +838,78 @@
 
 .bible-verse-btn-group {
   display: flex;
+  align-items: center;
   gap: var(--size-4-2);
   flex-shrink: 0;
+}
+
+/* ── 창 글자 크기 — 성경 구절 창 · 설교 성경 지도 창 공용 (font-scale-ui.ts) ──
+   창을 감싼 틀에 배율(--bv-font-scale)을 달고, 그 창 안에서만 옵시디언의 글자 크기 변수를 키운다.
+   틀에서 원래 값을 따로 받아 두어야(--bv-font-*) 창에서 같은 이름을 다시 정할 수 있다 */
+.modal-container.bible-verse-font-host {
+  --bv-font-smaller: var(--font-ui-smaller);
+  --bv-font-small: var(--font-ui-small);
+  --bv-font-medium: var(--font-ui-medium);
+  --bv-font-large: var(--font-ui-large);
+}
+
+.modal-container.bible-verse-font-host > .modal {
+  --font-ui-smaller: calc(var(--bv-font-smaller) * var(--bv-font-scale, 1));
+  --font-ui-small: calc(var(--bv-font-small) * var(--bv-font-scale, 1));
+  --font-ui-medium: calc(var(--bv-font-medium) * var(--bv-font-scale, 1));
+  --font-ui-large: calc(var(--bv-font-large) * var(--bv-font-scale, 1));
+}
+
+/* 「가− 100% 가+」 — 작은 가 · 숫자 · 큰 가 */
+.bible-verse-font {
+  display: inline-flex;
+  align-items: stretch;
+  flex-shrink: 0;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-s);
+  overflow: hidden;
+}
+
+.bible-verse-font button.bible-verse-font-btn {
+  height: auto;
+  min-width: 26px;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-muted);
+  font-size: 12px; /* 단추 자체는 배율을 따라 커지지 않는다 — 누르는 자리가 움직이지 않게 */
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.bible-verse-font button.bible-verse-font-btn + button.bible-verse-font-btn {
+  border-left: 1px solid var(--background-modifier-border);
+}
+
+.bible-verse-font button.bible-verse-font-btn:hover:not(:disabled) {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+
+.bible-verse-font button.bible-verse-font-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.bible-verse-font button.bible-verse-font-btn.is-smaller { font-size: 10px; }
+.bible-verse-font button.bible-verse-font-btn.is-larger { font-size: 14px; font-weight: var(--font-semibold); }
+
+.bible-verse-font button.bible-verse-font-btn.is-value {
+  min-width: 44px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 설교 성경 지도 — 조작 줄 오른쪽 끝 */
+.a4p-atlas-controls .bible-verse-font {
+  margin-left: auto;
+  align-self: center;
 }
 
 .bible-verse-footer {
@@ -1135,7 +1205,7 @@
 
 .a4p-atlas-genre {
   display: grid;
-  grid-template-columns: 66px 1fr;
+  grid-template-columns: calc(66px * var(--bv-font-scale, 1)) 1fr;
   gap: 8px;
   align-items: start;
   margin-bottom: 6px;
@@ -1160,8 +1230,9 @@
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  min-width: 42px;
-  height: 36px;
+  /* 칸 크기 · 작은 글자는 px로 잡혀 있어 글자 크기 배율을 직접 곱한다 */
+  min-width: calc(42px * var(--bv-font-scale, 1));
+  height: calc(36px * var(--bv-font-scale, 1));
   padding: 2px 4px;
   overflow: hidden;
   border: 1px solid var(--background-modifier-border);
@@ -1216,7 +1287,7 @@
 
 .a4p-atlas-cell-count {
   font-family: var(--font-monospace);
-  font-size: 10px;
+  font-size: calc(10px * var(--bv-font-scale, 1));
   opacity: 0.85;
 }
 
@@ -1266,13 +1337,13 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 20px;
-  height: 20px;
+  width: calc(20px * var(--bv-font-scale, 1));
+  height: calc(20px * var(--bv-font-scale, 1));
   overflow: hidden;
   border: 1px solid var(--background-modifier-border);
   border-radius: 4px;
   color: var(--text-muted);
-  font-size: 9px;
+  font-size: calc(9px * var(--bv-font-scale, 1));
 }
 
 .a4p-atlas-list {
@@ -1388,7 +1459,7 @@
 /* 좁은 화면(사이드바·휴대폰) — 목록은 두 줄로 */
 @media (max-width: 640px) {
   .a4p-atlas-genre {
-    grid-template-columns: 54px 1fr;
+    grid-template-columns: calc(54px * var(--bv-font-scale, 1)) 1fr;
   }
 
   .a4p-atlas-row {

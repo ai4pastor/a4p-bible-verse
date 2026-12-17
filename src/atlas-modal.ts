@@ -10,6 +10,7 @@
  *   고른 책의 인용(절 링크 + 「창세기 22:1-18」 같은 글자 표기)을 강조하고 「창세기 인용 2/5」 ↑/↓로 옮겨 간다.
  *   [열기] = 창을 닫고 새 탭(지금 보는 인용 앞 소제목으로). 미리보기 안 링크 = 그 노트를 이어서 미리보기(← 로 복귀).
  */
+import { applyFontScale, renderFontControl } from "./font-scale-ui";
 import { App, Component, MarkdownRenderer, Modal, TFile, TFolder, setTooltip } from "obsidian";
 import { BOOK_BY_ABBREV } from "./books";
 import {
@@ -120,6 +121,8 @@ export class SermonAtlasModal extends Modal {
   onOpen() {
     this.modalEl.addClass("bible-verse-atlas-modal");
     this.titleEl.setText("설교 성경 지도");
+    // 글자 크기 — 지도가 비어 안내만 뜰 때도 적용되게 먼저 입힌다 (단추는 조작 줄에)
+    applyFontScale(this.containerEl, this.plugin.settings.fontScale);
     this.contentEl.addClass("a4p-atlas");
     this.mainEl = this.contentEl.createDiv({ cls: "a4p-atlas-main" });
     this.previewEl = this.contentEl.createDiv({ cls: "bible-verse-preview a4p-atlas-preview" });
@@ -246,6 +249,9 @@ export class SermonAtlasModal extends Modal {
         this.render();
       },
     );
+
+    // 글자 크기 「가− 100% 가+」 — 조작 줄 오른쪽 끝 (성경 구절 창과 같은 값)
+    renderFontControl(controls, this.plugin, this.containerEl);
 
     const sum = summarize(list, agg);
     const summary = el.createDiv({ cls: "a4p-atlas-summary" });

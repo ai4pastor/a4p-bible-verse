@@ -4,6 +4,7 @@ import { AddVersionModal } from "./add-version-modal";
 import { QuoteTitleScan } from "./bible-data";
 import { confirmModal } from "./confirm-modal";
 import { FolderSuggest } from "./folder-suggest";
+import { FONT_SCALE_DEFAULT, fontScaleOptions, sanitizeFontScale } from "./font-scale";
 import {
   MODAL_SIZE_PRESETS,
   describeModalSize,
@@ -72,6 +73,11 @@ export interface BibleVerseSettings {
    */
   modalWidth: number;
   modalHeight: number;
+  /**
+   * 성경 구절 창 · 설교 성경 지도 창의 글자 크기(퍼센트, 100 = 그대로) — 창 안 「가− 가+」 단추나
+   * 설정에서 바꾼다. 80~160, 10 단위(font-scale.ts)
+   */
+  fontScale: number;
 }
 
 export const DEFAULT_SETTINGS: BibleVerseSettings = {
@@ -94,6 +100,7 @@ export const DEFAULT_SETTINGS: BibleVerseSettings = {
   enableKeywordSearch: true,
   modalWidth: 0,
   modalHeight: 0,
+  fontScale: 100,
 };
 
 type StatusKind = "ok" | "warn";
@@ -156,6 +163,9 @@ export class BibleVerseSettingTab extends PluginSettingTab {
 
     this.renderVersionSection(containerEl);
 
+    // ── 삽입: 일반 삽입 바로 아래에 병렬 삽입 — 두 삽입 방식을 붙여 둔다(사이에 다른 설정을 끼우지 않는다) ──
+    new Setting(containerEl).setName("일반 삽입").setHeading();
+
     new Setting(containerEl)
       .setName("삽입 형식")
       .setDesc(
@@ -185,6 +195,20 @@ export class BibleVerseSettingTab extends PluginSettingTab {
       });
 
     new Setting(containerEl)
+      .setName("각주 표기 정리")
+      .setDesc(
+        "삽입·복사 시 본문에 섞인 소제목(<다윗의 노래>)과 각주 마커(a), (a. …))를 제거합니다.",
+      )
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.stripAnnotations)
+          .onChange(async (value) => {
+            this.plugin.settings.stripAnnotations = value;
+            await this.plugin.persist();
+          }),
+      );
+
+    new Setting(containerEl)
       .setName("에디터 자동완성")
       .setDesc("노트에서 트리거 문자열 + 참조(예: ;;요3:16)를 입력하면 역본을 골라 바로 삽입합니다.")
       .addToggle((toggle) =>
@@ -206,88 +230,6 @@ export class BibleVerseSettingTab extends PluginSettingTab {
             await this.plugin.persist();
           }),
       );
-
-    new Setting(containerEl)
-      .setName("본문 키워드 검색 사용")
-      .setDesc(
-        "참조 형식이 아닌 입력(예: 사랑 은혜)을 성경 본문에서 찾습니다. 첫 검색 때 전체 구절 노트(약 3만 개)를 읽어 인덱스를 만들고 메모리를 100MB 이상 사용합니다. 사양이 낮은 PC에서 옵시디언이 느려지면 끄세요 — 장절 참조 검색·자동완성·삽입은 그대로 동작합니다. 켜 두어도 인덱스는 처음 단어 검색 때 확인을 거친 뒤에만 만듭니다.",
-      )
-      .addToggle((toggle) =>
-        toggle
-          .setValue(this.plugin.settings.enableKeywordSearch)
-          .onChange(async (value) => {
-            this.plugin.settings.enableKeywordSearch = value;
-            // 끄면 메모리에 올라온 인덱스를 즉시 해제한다 (디스크 캐시 파일은 그대로 둔다)
-            if (!value) this.plugin.verseIndex.invalidate();
-            await this.plugin.persist();
-            this.display(); // 하위 옵션(대상 역본) 표시 여부 갱신
-          }),
-      );
-
-    if (this.plugin.settings.enableKeywordSearch) {
-      new Setting(containerEl)
-        .setName("키워드 검색 대상 역본")
-        .setDesc(
-          "본문 키워드 검색(예: \"사랑 은혜\") 시 현재 선택한 역본에서만 찾을지, 등록한 역본 전체에서 찾을지 정합니다. 첫 키워드 검색 시 인덱스 생성에 몇 초가 걸리며, 이후에는 캐시로 바로 검색됩니다.",
-        )
-        .addDropdown((drop) => {
-          drop.addOption("current", "현재 선택 역본만");
-          drop.addOption("all", `등록된 역본 전체 (${this.plugin.settings.versions.length}개)`);
-          drop
-            .setValue(this.plugin.settings.keywordSearchScope)
-            .onChange(async (value) => {
-              this.plugin.settings.keywordSearchScope = value as "current" | "all";
-              await this.plugin.persist();
-            });
-        });
-    }
-
-    new Setting(containerEl)
-      .setName("각주 표기 정리")
-      .setDesc(
-        "삽입·복사 시 본문에 섞인 소제목(<다윗의 노래>)과 각주 마커(a), (a. …))를 제거합니다.",
-      )
-      .addToggle((toggle) =>
-        toggle
-          .setValue(this.plugin.settings.stripAnnotations)
-          .onChange(async (value) => {
-            this.plugin.settings.stripAnnotations = value;
-            await this.plugin.persist();
-          }),
-      );
-
-    this.addFolderField(containerEl, {
-      name: "주석 폴더 경로",
-      desc: "주석 노트 패키지를 넣어둔 폴더를 선택하세요. 성경 폴더와 다른 위치여도 됩니다. 장 통합주석 노트가 있으면 모달에 주석 바로가기가 표시됩니다. 비우면 주석 기능을 끕니다.",
-      getValue: () => this.plugin.settings.commentaryPath,
-      setValue: (v) => {
-        this.plugin.settings.commentaryPath = v;
-        this.plugin.bibleData.invalidateCommentary();
-      },
-      validate: () => this.plugin.bibleData.validateCommentary(),
-    });
-
-    this.addFolderField(containerEl, {
-      name: "연구 자료 폴더 경로",
-      desc: "성경 구절을 중심으로 정리한 연구 노트(견해 지도·원문 발췌 등)를 넣어둔 폴더를 선택하세요. 검색한 구절 노트로 가는 링크가 있는 노트를 모달의 「연구 자료」에 보여줍니다. 위 폴더의 노트(견해 지도)가 링크한 하위 폴더의 노트(원문 발췌)는 그 아래에 묶어 접어 둡니다. 비우면 이 기능을 끕니다.",
-      getValue: () => this.plugin.settings.researchPath,
-      setValue: (v) => {
-        this.plugin.settings.researchPath = v;
-      },
-      validate: () => this.plugin.bibleData.validateResearchFolder(),
-    });
-
-    this.addFolderField(containerEl, {
-      name: "설교 폴더 경로",
-      desc: "검색한 구절을 인용한 설교를 이 폴더에서 찾아 모달에 보여줍니다. 비우면 성경·주석·연구 자료 폴더를 제외한 전체 볼트에서 찾습니다.",
-      getValue: () => this.plugin.settings.sermonFolder,
-      setValue: (v) => {
-        this.plugin.settings.sermonFolder = v;
-      },
-      validate: () => this.plugin.bibleData.validateSermonFolder(),
-    });
-
-    this.renderModalSizeSetting(containerEl);
 
     new Setting(containerEl).setName("병렬 삽입 (이중 역본)").setHeading();
 
@@ -328,6 +270,97 @@ export class BibleVerseSettingTab extends PluginSettingTab {
 
     const parallelStatusEl = containerEl.createDiv({ cls: "bible-verse-settings-status" });
     this.renderStatusLine(parallelStatusEl, this.parallelStatus);
+
+    // ── 함께 보여 줄 자료가 있는 폴더 ──
+    new Setting(containerEl).setName("자료 폴더 (주석 · 연구 자료 · 설교)").setHeading();
+
+    this.addFolderField(containerEl, {
+      name: "주석 폴더 경로",
+      desc: "주석 노트 패키지를 넣어둔 폴더를 선택하세요. 성경 폴더와 다른 위치여도 됩니다. 장 통합주석 노트가 있으면 모달에 주석 바로가기가 표시됩니다. 비우면 주석 기능을 끕니다.",
+      getValue: () => this.plugin.settings.commentaryPath,
+      setValue: (v) => {
+        this.plugin.settings.commentaryPath = v;
+        this.plugin.bibleData.invalidateCommentary();
+      },
+      validate: () => this.plugin.bibleData.validateCommentary(),
+    });
+
+    this.addFolderField(containerEl, {
+      name: "연구 자료 폴더 경로",
+      desc: "성경 구절을 중심으로 정리한 연구 노트(견해 지도·원문 발췌 등)를 넣어둔 폴더를 선택하세요. 검색한 구절 노트로 가는 링크가 있는 노트를 모달의 「연구 자료」에 보여줍니다. 위 폴더의 노트(견해 지도)가 링크한 하위 폴더의 노트(원문 발췌)는 그 아래에 묶어 접어 둡니다. 비우면 이 기능을 끕니다.",
+      getValue: () => this.plugin.settings.researchPath,
+      setValue: (v) => {
+        this.plugin.settings.researchPath = v;
+      },
+      validate: () => this.plugin.bibleData.validateResearchFolder(),
+    });
+
+    this.addFolderField(containerEl, {
+      name: "설교 폴더 경로",
+      desc: "검색한 구절을 인용한 설교를 이 폴더에서 찾아 모달에 보여줍니다. 비우면 성경·주석·연구 자료 폴더를 제외한 전체 볼트에서 찾습니다.",
+      getValue: () => this.plugin.settings.sermonFolder,
+      setValue: (v) => {
+        this.plugin.settings.sermonFolder = v;
+      },
+      validate: () => this.plugin.bibleData.validateSermonFolder(),
+    });
+
+    // ── 검색 · 화면 ──
+    new Setting(containerEl).setName("검색 · 화면").setHeading();
+
+    new Setting(containerEl)
+      .setName("본문 키워드 검색 사용")
+      .setDesc(
+        "참조 형식이 아닌 입력(예: 사랑 은혜)을 성경 본문에서 찾습니다. 첫 검색 때 전체 구절 노트(약 3만 개)를 읽어 인덱스를 만들고 메모리를 100MB 이상 사용합니다. 사양이 낮은 PC에서 옵시디언이 느려지면 끄세요 — 장절 참조 검색·자동완성·삽입은 그대로 동작합니다. 켜 두어도 인덱스는 처음 단어 검색 때 확인을 거친 뒤에만 만듭니다.",
+      )
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.enableKeywordSearch)
+          .onChange(async (value) => {
+            this.plugin.settings.enableKeywordSearch = value;
+            // 끄면 메모리에 올라온 인덱스를 즉시 해제한다 (디스크 캐시 파일은 그대로 둔다)
+            if (!value) this.plugin.verseIndex.invalidate();
+            await this.plugin.persist();
+            this.display(); // 하위 옵션(대상 역본) 표시 여부 갱신
+          }),
+      );
+
+    if (this.plugin.settings.enableKeywordSearch) {
+      new Setting(containerEl)
+        .setName("키워드 검색 대상 역본")
+        .setDesc(
+          "본문 키워드 검색(예: \"사랑 은혜\") 시 현재 선택한 역본에서만 찾을지, 등록한 역본 전체에서 찾을지 정합니다. 첫 키워드 검색 시 인덱스 생성에 몇 초가 걸리며, 이후에는 캐시로 바로 검색됩니다.",
+        )
+        .addDropdown((drop) => {
+          drop.addOption("current", "현재 선택 역본만");
+          drop.addOption("all", `등록된 역본 전체 (${this.plugin.settings.versions.length}개)`);
+          drop
+            .setValue(this.plugin.settings.keywordSearchScope)
+            .onChange(async (value) => {
+              this.plugin.settings.keywordSearchScope = value as "current" | "all";
+              await this.plugin.persist();
+            });
+        });
+    }
+
+    this.renderModalSizeSetting(containerEl);
+
+    new Setting(containerEl)
+      .setName("창 글자 크기")
+      .setDesc(
+        "성경 구절 창과 설교 성경 지도 창의 글자 크기입니다(두 창이 같은 값을 씁니다). 창 안의 「가− · 가+」 단추로도 바꿀 수 있고, 가운데 숫자를 누르면 기본 크기로 돌아갑니다. 옵시디언의 다른 화면은 바뀌지 않습니다.",
+      )
+      .addDropdown((drop) => {
+        for (const v of fontScaleOptions()) {
+          drop.addOption(String(v), v === FONT_SCALE_DEFAULT ? `${v}% (기본)` : `${v}%`);
+        }
+        drop
+          .setValue(String(sanitizeFontScale(this.plugin.settings.fontScale)))
+          .onChange(async (value) => {
+            this.plugin.settings.fontScale = sanitizeFontScale(Number(value));
+            await this.plugin.persist();
+          });
+      });
   }
 
   hide(): void {
@@ -345,7 +378,7 @@ export class BibleVerseSettingTab extends PluginSettingTab {
     this.containerEl.scrollTop = top;
   }
 
-  // ── 역본 섹션 ───────────────────────────────────────────
+  // ── 창 크기 ─────────────────────────────────────────────
 
   /**
    * 성경 구절 창 크기 — 프리셋을 고르거나, 창 가장자리를 끌어 정한 크기를 보여 준다.
@@ -372,6 +405,8 @@ export class BibleVerseSettingTab extends PluginSettingTab {
         });
       });
   }
+
+  // ── 역본 섹션 ───────────────────────────────────────────
 
   private renderVersionSection(containerEl: HTMLElement) {
     const s = this.plugin.settings;

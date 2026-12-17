@@ -15,6 +15,7 @@ import type BibleVersePlugin from "./main";
 import { extractHeadingSection, stripAnnotations } from "./note-parser";
 import { formatReference, parseLinkTarget, parseReference } from "./reference-parser";
 import { insertBlock } from "./insert";
+import { renderFontControl } from "./font-scale-ui";
 import { SearchHit, indexCoverage, searchVerses } from "./search";
 import { BibleReference, IndexEntry, Version, VerseData } from "./types";
 import { shortLabel, versionNames } from "./versions";
@@ -249,6 +250,8 @@ export class VerseInsertModal extends Modal {
       text: "Enter 삽입 · ↓ 목록 · Space 선택 · ⇧클릭·끌기 여러 절 · Cmd+Enter 한 절(유지) · Tab 역본 · Cmd+Shift+C 복사 · 뒤로가기(⌘[) 이전 화면",
     });
     const btnGroup = footer.createDiv({ cls: "bible-verse-btn-group" });
+    // 글자 크기 「가− 100% 가+」 — 이 창과 설교 성경 지도 창이 같은 값을 쓴다
+    renderFontControl(btnGroup, this.plugin, this.containerEl);
     this.footerBackBtnEl = btnGroup.createEl("button", { text: "← 뒤로" });
     this.footerBackBtnEl.title = "이전 화면으로 (⌘[ · 마우스 뒤로가기)";
     this.footerBackBtnEl.tabIndex = -1;

@@ -1,6 +1,7 @@
 import { Plugin, TFolder } from "obsidian";
 import { AtlasViewState, SermonAtlasModal, defaultAtlasState } from "./atlas-modal";
 import { BibleData } from "./bible-data";
+import { sanitizeFontScale } from "./font-scale";
 import { sanitizeModalSize } from "./modal-size";
 import { isUnderFolder, normalizeFolderPath } from "./paths";
 import { RecentSearch, addRecent, sanitizeRecents } from "./recent";
@@ -202,6 +203,7 @@ export default class BibleVersePlugin extends Plugin {
     const size = sanitizeModalSize(this.settings.modalWidth, this.settings.modalHeight);
     this.settings.modalWidth = size.width;
     this.settings.modalHeight = size.height;
+    this.settings.fontScale = sanitizeFontScale(this.settings.fontScale);
     // 저장된 설정이 없으면(신규 설치) 마이그레이션 불필요 — 최신 버전으로 간주
     this.loadedSettingsVersion = raw.settings ? (raw.settingsVersion ?? 1) : SETTINGS_VERSION;
   }
