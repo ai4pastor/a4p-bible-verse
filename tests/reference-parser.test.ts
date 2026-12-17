@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   formatReference,
+  parseBookOnly,
   parseLinkTarget,
   parseReference,
 } from "../src/reference-parser";
@@ -253,5 +254,32 @@ describe("실패 kind — 키워드 폴백 판별", () => {
   });
   it("빈 입력 → reference", () => {
     expect(failKind("")).toBe("reference");
+  });
+});
+
+describe("parseBookOnly — 책 이름만 친 입력", () => {
+  it("정식 이름 · 약자 · 끝의 공백과 점", () => {
+    expect(parseBookOnly("마태복음")?.abbrev).toBe("마");
+    expect(parseBookOnly("마")?.name).toBe("마태복음");
+    expect(parseBookOnly(" 요한복음 ")?.abbrev).toBe("요");
+    expect(parseBookOnly("고전.")?.name).toBe("고린도전서");
+    expect(parseBookOnly("시편")?.abbrev).toBe("시");
+  });
+  it("자모가 풀린(NFD) 입력도 알아본다", () => {
+    expect(parseBookOnly("마태복음".normalize("NFD"))?.abbrev).toBe("마");
+  });
+  it("장 · 절이 붙었거나 다른 글자가 섞이면 책만 친 것이 아니다", () => {
+    expect(parseBookOnly("마5")).toBeNull();
+    expect(parseBookOnly("마태복음 5장")).toBeNull();
+    expect(parseBookOnly("요3:16")).toBeNull();
+    expect(parseBookOnly("사랑")).toBeNull();
+    expect(parseBookOnly("마태")).toBeNull();
+    expect(parseBookOnly("")).toBeNull();
+    expect(parseBookOnly("   ")).toBeNull();
+  });
+  it("요한일서처럼 다른 책 이름으로 시작하는 책도 정확히 가린다", () => {
+    expect(parseBookOnly("요일")?.name).toBe("요한1서");
+    expect(parseBookOnly("요한1서")?.abbrev).toBe("요일");
+    expect(parseBookOnly("요한일서")?.abbrev).toBe("요일"); // 별칭
   });
 });

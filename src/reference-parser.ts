@@ -1,5 +1,16 @@
-import { BOOK_BY_ABBREV, BOOK_TOKENS, BOOKS } from "./books";
+import { BOOK_BY_ABBREV, BOOK_TOKENS, BOOKS, BookInfo } from "./books";
 import { BibleReference, ParseResult } from "./types";
+
+/**
+ * 책 이름(정식명 · 약자 · 별칭)만 친 입력이면 그 책 — 「마태복음」 · 「마」 · 「마태복음 」.
+ * 장 · 절이 붙었거나 다른 글자가 섞였으면 null(장절 참조 · 단어 검색으로 간다).
+ * 성경 구절 창이 이 입력에서 「그 책으로 한 설교」를 보여 준다.
+ */
+export function parseBookOnly(input: string): BookInfo | null {
+  const query = input.normalize("NFC").trim().replace(/[\s.]+$/, "");
+  if (!query) return null;
+  return BOOK_TOKENS.find(([token]) => token === query)?.[1] ?? null;
+}
 
 /** 장·절 부분 문법: "3" / "3장" / "23편" / "3:16" / "3_16" / "3장 16절" / "3:16-20" */
 const CHAPTER_VERSE_RE =

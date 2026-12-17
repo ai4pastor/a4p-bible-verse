@@ -13,7 +13,22 @@ import { BibleData, LoadResult } from "./bible-data";
 import { formatPlainVerses, formatVerses, groupForInsert } from "./formatter";
 import type BibleVersePlugin from "./main";
 import { extractHeadingSection, stripAnnotations } from "./note-parser";
-import { formatReference, parseLinkTarget, parseReference } from "./reference-parser";
+import {
+  formatReference,
+  parseBookOnly,
+  parseLinkTarget,
+  parseReference,
+} from "./reference-parser";
+import {
+  AtlasMode,
+  AtlasSermon,
+  bookMentionPattern,
+  buildSermons,
+  compareAtlasSermons,
+  passageLabel,
+  sermonsForBook,
+} from "./atlas";
+import { BOOK_BY_ABBREV, BookInfo } from "./books";
 import { insertBlock } from "./insert";
 import { renderFontControl } from "./font-scale-ui";
 import { SearchHit, indexCoverage, searchVerses } from "./search";
@@ -79,6 +94,11 @@ interface PreviewOpts {
   /** 있으면 렌더 후 이 볼트 경로들을 가리키는 링크를 강조하고 첫 인용 위치로 스크롤 (인용한 설교) */
   highlightPaths?: string[];
   /**
+   * 있으면 그 책(약자)을 인용한 곳을 모두 강조한다 — 그 책 절 노트로 가는 링크 + 글자로 적은 표기
+   * (「마태복음 5:3」 · 「(마 5:3-12)」). 책 이름으로 찾은 설교 목록에서 연 미리보기 (설교 성경 지도와 같은 강조)
+   */
+  bookCite?: string;
+  /**
    * 이 미리보기를 연 목록 줄(인용한 설교·연구 자료)의 노트 경로 — 미리보기 안의 링크를 따라가도 그대로
    * 물려받아, 왼쪽 줄 표시와 「이전·다음 노트」(⌥↑↓)의 기준이 된다
    */
@@ -91,6 +111,21 @@ export interface ResumePoint {
   /** 칩에 보일 이름 — 「요한복음 3:16 › 설교 제목」 */
   label: string;
   opts: PreviewOpts;
+}
+
+/**
+ * 책 이름만 친 검색(「마태복음」)의 결과 — 그 책으로 한 설교. 설교 성경 지도와 같은 계산을 쓴다
+ * (state: 설교 폴더 미지정 "unset" · 폴더 없음 "missing"이면 목록 대신 안내)
+ */
+interface BookView {
+  book: BookInfo;
+  state: "unset" | "missing" | "ok";
+  /** 그 책이 주 본문인 설교 — 최신순 */
+  main: AtlasSermon[];
+  /** 본문 안에서 인용만 한 설교까지 — 최신순 */
+  all: AtlasSermon[];
+  /** 부서 배지 색 (설교 폴더 아래 분류 폴더 순) */
+  colors: Map<string, number>;
 }
 
 /** 절 목록을 끌어서 고르는 중 — on: 처음 누른 줄이 바뀐 상태(지나가는 줄을 모두 이 상태로), last: 마지막으로 지난 줄 */
@@ -108,6 +143,11 @@ const STEP_KEYS = Platform.isMacOS ? "⌥↑ ⌥↓" : "Alt+↑ Alt+↓";
 type NavState =
   | { kind: "preview"; opts: PreviewOpts }
   | { kind: "search"; query: string; filter?: ResultFilter };
+
+/** 약자 → 정식 책 이름 (모르는 약자는 그대로) */
+function formatBookName(abbrev: string): string {
+  return BOOK_BY_ABBREV.get(abbrev)?.name ?? abbrev;
+}
 
 export class VerseInsertModal extends Modal {
   private plugin: BibleVersePlugin;
@@ -142,6 +182,10 @@ export class VerseInsertModal extends Modal {
   /** 절 목록 끌어서 고르기 · ⇧+클릭 범위의 기준 줄(마지막으로 누른 줄, 목록을 다시 그리면 -1) */
   private dragSelect: DragSelect | null = null;
   private selectAnchor = -1;
+  /** 책 이름만 친 검색의 결과 — null이 아니면 목록 자리에 그 책으로 한 설교가 나온다 (참조 · 단어 검색과 상호 배타) */
+  private bookView: BookView | null = null;
+  /** 책 설교 목록의 기준 — 주 본문 / 인용 포함. 창이 열려 있는 동안 유지 */
+  private bookMode: AtlasMode = "main";
   /** 지금 목록(참조·단어 검색 결과)을 만든 검색어 — 「최근」에 남길 때 쓴다(입력창은 그새 바뀌었을 수 있다) */
   private resultQuery = "";
   private previewOpen = false;
@@ -528,7 +572,16 @@ export class VerseInsertModal extends Modal {
       this.ref = null;
       this.loaded = null;
       this.keywordHits = null;
+      this.bookView = null;
       this.renderEmptyState();
+      return;
+    }
+
+    // 책 이름만 친 입력(「마태복음」 · 「마」) — 그 책으로 한 설교 목록
+    this.bookView = null;
+    const onlyBook = parseBookOnly(query);
+    if (onlyBook) {
+      this.runBookSearch(onlyBook, query);
       return;
     }
 
@@ -715,6 +768,148 @@ export class VerseInsertModal extends Modal {
     this.updateInsertButton();
   }
 
+  // ── 책 이름으로 찾기: 그 책으로 한 설교 ──────────────────
+
+  /**
+   * 책 이름만 친 검색 — 설교 폴더의 설교 가운데 그 책을 다룬 것을 모은다(설교 성경 지도와 같은 계산,
+   * 메타데이터 캐시만 읽어 노트를 열지 않는다). 주 본문 설교가 기본이고 「인용 포함」으로 넓힌다.
+   */
+  private runBookSearch(book: BookInfo, query: string) {
+    this.ref = null;
+    this.loaded = null;
+    this.keywordHits = null;
+    this.selected = new Set();
+    this.highlight = -1;
+    this.citing = [];
+    this.research = [];
+    this.clearResults();
+
+    const input = this.data.sermonAtlasInput();
+    const sermons = input.state === "ok" ? buildSermons(input.notes) : [];
+    const pick = (mode: AtlasMode) => sermonsForBook(sermons, book.abbrev, mode).sort(compareAtlasSermons);
+    this.bookView = {
+      book,
+      state: input.state,
+      main: pick("main"),
+      all: pick("all"),
+      colors: this.groupColors(input.root),
+    };
+    this.resultQuery = query;
+    this.renderVersionBar();
+    this.updateInsertButton();
+    this.renderBookView();
+  }
+
+  /** 지금 보일 기준 — 주 본문 설교가 없고 인용한 설교만 있으면 인용 포함으로 보여 준다 */
+  private bookModeShown(view: BookView): AtlasMode {
+    return this.bookMode === "main" && view.main.length === 0 && view.all.length > 0
+      ? "all"
+      : this.bookMode;
+  }
+
+  private renderBookView() {
+    const view = this.bookView;
+    if (!view) return;
+    const { book } = view;
+    this.filterEl.empty();
+    this.listEl.empty();
+    this.contextEl.empty();
+    const example = `${book.abbrev}1:1`;
+
+    if (view.state !== "ok") {
+      this.setStatus(`${book.name} — 장·절을 이어서 입력하면 구절을 찾습니다 (예: ${example})`, "muted");
+      this.listEl.createDiv({
+        cls: "bible-verse-filter-empty",
+        text:
+          view.state === "unset"
+            ? "책 이름만 입력하면 그 책으로 한 설교를 보여 줍니다 — 설정 → A4P 성경구절 → 설교 폴더 경로를 지정해 주세요."
+            : "설정의 설교 폴더 경로를 찾을 수 없어 이 책으로 한 설교를 보여 주지 못합니다 — 설정에서 경로를 확인해 주세요.",
+      });
+      return;
+    }
+
+    const mode = this.bookModeShown(view);
+    const list = mode === "main" ? view.main : view.all;
+    this.setStatus(
+      view.all.length === 0
+        ? `${book.name} — 이 책으로 한 설교가 없습니다 · 장·절을 이어서 입력하면 구절을 찾습니다 (예: ${example})`
+        : `${book.name} 설교 ${list.length}편 (${mode === "main" ? "주 본문" : "인용 포함"}) · 장·절을 이어서 입력하면 구절을 찾습니다`,
+      view.all.length === 0 ? "muted" : "ok",
+    );
+    if (view.all.length === 0) return;
+
+    // 기준 줄 — 주 본문 / 인용 포함 (칩 숫자 = 누르면 나오는 편수)
+    const chips = this.filterRow("기준");
+    const modeChip = (label: string, value: AtlasMode, count: number, title: string) => {
+      const btn = chips.createEl("button", { cls: "bible-verse-chip bible-verse-filter-chip" });
+      btn.toggleClass("is-active", mode === value);
+      btn.createSpan({ text: label });
+      btn.createSpan({ cls: "bible-verse-filter-count", text: count.toLocaleString() });
+      btn.title = title;
+      btn.tabIndex = -1;
+      if (count === 0 && mode !== value) btn.disabled = true;
+      btn.addEventListener("click", () => {
+        this.bookMode = value;
+        if (this.previewOpen) this.closePreview();
+        this.renderBookView();
+        this.inputEl.focus();
+      });
+    };
+    modeChip("주 본문", "main", view.main.length, `설교 본문이 ${book.name}인 설교`);
+    modeChip("인용 포함", "all", view.all.length, `설교 안에서 ${book.name} 구절을 인용만 한 설교까지`);
+    if (list.length >= 2 && !Platform.isMobile) {
+      chips.createSpan({ cls: "bible-verse-citing-hint", text: `${STEP_KEYS} 넘겨 보기` }).title =
+        "미리보기를 연 채 이전·다음 설교로 넘깁니다 · ⌘/Ctrl+클릭은 새 탭으로 열기";
+    }
+
+    // 설교 줄 — 인용한 설교와 같은 모양(날짜 · 부서 · 제목 · 본문), 찾은 것은 전부 보여 준다(목록이 스크롤)
+    const hasGroups = list.some((s) => s.dept);
+    const section = this.listEl.createDiv({ cls: "bible-verse-citing bible-verse-book-sermons" });
+    const rows = section.createDiv({
+      cls: `bible-verse-citing-list${hasGroups ? "" : " is-flat"}`,
+    });
+    for (const s of list) {
+      const path = this.bookSermonPath(s, book.abbrev);
+      const meta = { ...this.noteMeta(s.paths[0], SERMON_DATE_KEYS) };
+      if (!meta.date && s.date) meta.date = s.date;
+      // 본문 칸 — 이 책의 본문, 인용만 한 설교는 그 설교의 주 본문 뒤에 (인용)
+      const own = s.main.filter((p) => p.book === book.abbrev).map(passageLabel);
+      meta.passage = own.length
+        ? own.join(", ")
+        : s.main.length
+          ? `${s.main.map(passageLabel).join(", ")} (인용)`
+          : "(인용)";
+      const row = this.noteRow(rows, { path, meta, group: s.dept || undefined }, hasGroups ? view.colors : null, (e) =>
+        this.onBookSermonClick(e, path, book.abbrev),
+      );
+      if (s.paths.length > 1) row.title = s.paths.join("\n");
+    }
+    this.syncCitingActive();
+  }
+
+  /** 같은 설교로 묶인 노트가 여럿이면 본문에 그 책 링크가 있는 판을 먼저 */
+  private bookSermonPath(s: AtlasSermon, abbrev: string): string {
+    if (s.paths.length < 2) return s.paths[0];
+    return s.paths.find((p) => this.data.versePathsLinkedFrom(p, abbrev).length > 0) ?? s.paths[0];
+  }
+
+  /** 책 설교 줄 클릭 — 미리보기에서 그 책 인용 위치 강조, ⌘/Ctrl+클릭이면 새 탭으로 바로 */
+  private onBookSermonClick(e: MouseEvent, path: string, abbrev: string) {
+    const file = this.app.vault.getAbstractFileByPath(path);
+    if (!(file instanceof TFile)) return;
+    if (e.metaKey || e.ctrlKey) {
+      void this.app.workspace.openLinkText(path, "", true);
+      this.close();
+      return;
+    }
+    const replace = this.stepping && this.previewOpen;
+    if (replace) {
+      while (this.navStack[this.navStack.length - 1]?.kind === "preview") this.navStack.pop();
+      this.updateBackButton();
+    }
+    void this.openPreview({ file, title: file.basename, bookCite: abbrev, rowPath: path }, replace);
+  }
+
   // ── 빈 화면: 이어 보기 · 최근 찾은 구절 ─────────────────
 
   /**
@@ -795,7 +990,8 @@ export class VerseInsertModal extends Modal {
     this.inputEl.focus();
     await this.runSearch();
     // 그새 다른 것을 쳤거나 검색이 실패했으면 미리보기는 열지 않는다
-    if (this.inputEl.value !== point.query || (!this.loaded && !this.keywordHits)) return;
+    if (this.inputEl.value !== point.query) return;
+    if (!this.loaded && !this.keywordHits && !this.bookView) return;
     void this.openPreview(point.opts);
   }
 
@@ -804,7 +1000,11 @@ export class VerseInsertModal extends Modal {
     const opts = this.currentPreview;
     if (!opts) return this.resultQuery ? null : this.plugin.resumePoint;
     if (!this.resultQuery) return null;
-    const what = this.ref && !this.keywordHits ? formatReference(this.ref) : this.resultQuery;
+    const what = this.bookView
+      ? `${this.bookView.book.name} 설교`
+      : this.ref && !this.keywordHits
+        ? formatReference(this.ref)
+        : this.resultQuery;
     return { query: this.resultQuery, label: `${what} › ${opts.title}`, opts };
   }
 
@@ -812,7 +1012,11 @@ export class VerseInsertModal extends Modal {
   private rememberCurrent() {
     const query = this.resultQuery;
     if (!query) return;
-    if (this.keywordHits) {
+    if (this.bookView) {
+      if (this.bookView.all.length > 0) {
+        this.plugin.rememberSearch({ query, label: `${this.bookView.book.name} 설교` });
+      }
+    } else if (this.keywordHits) {
       if (this.keywordHits.length > 0) this.plugin.rememberSearch({ query, label: query, keyword: true });
     } else if (this.ref && this.loaded && this.loaded.verses.length > 0) {
       this.plugin.rememberSearch({ query, label: formatReference(this.ref) });
@@ -1014,6 +1218,7 @@ export class VerseInsertModal extends Modal {
    * 결과가 1절 이하이고 걸린 필터도 없으면 그리지 않는다(참조 모드·0건 포함).
    */
   private renderFilterBar() {
+    if (this.bookView) return; // 책 설교 목록의 「기준」 줄이 이 자리를 쓴다
     this.filterEl.empty();
     const hits = this.keywordHits;
     if (!hits || (hits.length < 2 && !isFiltered(this.filter) && !this.selectedOnly)) return;
@@ -1372,6 +1577,24 @@ export class VerseInsertModal extends Modal {
       renderCiteNav(this.app, citeNav, body, blocks, file, highlightPaths, {
         onCurrent: (block) => (this.citeCurrent = block),
       });
+    } else if (opts.bookCite) {
+      // 책 이름으로 찾은 설교 — 그 책 절 노트 링크와 글자 표기를 모두 강조 (설교 성경 지도와 같다)
+      const abbrev = opts.bookCite;
+      const name = formatBookName(abbrev);
+      const paths = this.data.versePathsLinkedFrom(file.path, abbrev);
+      const blocks = markCitations(
+        this.app,
+        body,
+        file.path,
+        paths,
+        bookMentionPattern(abbrev) ?? undefined,
+      );
+      renderCiteNav(this.app, citeNav, body, blocks, file, paths, {
+        label: `${name} 인용`,
+        missingHint: `본문에서 ${name} 구절 링크나 표기(예: ${abbrev} 1:1, ${name} 1장)를 찾지 못했습니다 — 파일 이름이나 속성의 본문으로 이 책 설교에 들어 있습니다`,
+        propertyHint: `본문에는 없고 노트 속성(예: 성경구절)에만 ${name} 구절 링크가 있습니다`,
+        onCurrent: (block) => (this.citeCurrent = block),
+      });
     }
 
     // 미리보기 안의 위키링크 → 연쇄 미리보기 (모달을 떠나지 않음)
@@ -1571,7 +1794,8 @@ export class VerseInsertModal extends Modal {
    * [더보기]로 접힌 줄은 펼친 뒤에 닿는다.
    */
   private stepNote(dir: 1 | -1) {
-    const rows = Array.from(this.contextEl.querySelectorAll<HTMLElement>(NOTE_ROW_SELECTOR));
+    // 책 설교 목록(목록 자리)과 인용한 설교 · 연구 자료(아래 칸) — 화면에 보이는 순서
+    const rows = Array.from(this.contentEl.querySelectorAll<HTMLElement>(NOTE_ROW_SELECTOR));
     if (rows.length === 0) return;
     const current = this.currentPreview?.rowPath;
     const idx = current ? rows.findIndex((r) => r.dataset.path === current) : -1;
@@ -1662,7 +1886,7 @@ export class VerseInsertModal extends Modal {
         cls: `bible-verse-citing-list${hasGroups ? "" : " is-flat"}`,
       });
       for (const it of shown) {
-        this.noteRow(list, it, hasGroups ? colors : null, verse);
+        this.noteRow(list, it, hasGroups ? colors : null, (e) => this.onNoteClick(e, it.path, verse));
 
         // 이 노트가 링크한 하위 폴더 노트 — 묶음마다 「원문 발췌 20 ▸」, 펼치면 그 아래 줄에 칩
         for (const b of it.bundles) {
@@ -1753,7 +1977,7 @@ export class VerseInsertModal extends Modal {
         cls: `bible-verse-citing-list${hasGroups ? "" : " is-flat"}`,
       });
       for (const it of collapsible && !expanded ? items.slice(0, CITING_INITIAL) : items) {
-        this.noteRow(list, it, hasGroups ? colors : null, verse);
+        this.noteRow(list, it, hasGroups ? colors : null, (e) => this.onNoteClick(e, it.path, verse));
       }
       this.syncCitingActive();
 
@@ -1781,7 +2005,7 @@ export class VerseInsertModal extends Modal {
     list: HTMLElement,
     it: { path: string; meta: SermonMeta; group?: string },
     colors: Map<string, number> | null,
-    verse: VerseData,
+    onClick: (e: MouseEvent) => void,
   ) {
     const row = list.createDiv({ cls: "bible-verse-citing-item" });
     row.dataset.path = it.path;
@@ -1799,7 +2023,8 @@ export class VerseInsertModal extends Modal {
     if (it.meta.tag) title.createSpan({ cls: "bible-verse-citing-tag", text: it.meta.tag });
     row.createSpan({ cls: "bible-verse-citing-passage", text: it.meta.passage ?? "" });
     this.registerHover(row, it.path);
-    row.addEventListener("click", (e) => this.onNoteClick(e, it.path, verse));
+    row.addEventListener("click", onClick);
+    return row;
   }
 
   /**
@@ -1857,7 +2082,7 @@ export class VerseInsertModal extends Modal {
     const open = this.currentPreview
       ? (this.currentPreview.rowPath ?? this.currentPreview.file.path)
       : undefined;
-    this.contextEl
+    this.contentEl
       .querySelectorAll<HTMLElement>(NOTE_ROW_SELECTOR)
       .forEach((row) => row.toggleClass("is-active", row.dataset.path === open));
   }
