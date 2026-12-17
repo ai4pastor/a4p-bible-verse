@@ -42,6 +42,11 @@ export interface IndexEntry {
   path: string;
   /** 콜아웃 제목별 본문 (원문 그대로 — 각주 정리는 삽입 시점에 적용). 등록 역본 필터는 소비자 몫 */
   texts: Partial<Record<Version, string>>;
+  /**
+   * 이 항목을 읽었을 때 노트의 수정 시각(ms) — 저장해 둔 인덱스에서 바뀐 절만 다시 읽는 데 쓴다
+   * (index-refresh.ts). 0.16.0 이전에 저장한 인덱스에는 없다
+   */
+  mtime?: number;
 }
 
 /** 볼트에서 읽어온 한 절의 데이터 */

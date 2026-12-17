@@ -1,7 +1,7 @@
 import { App, Modal } from "obsidian";
 
 /**
- * 본문 키워드 인덱스를 처음 만들기 직전(디스크 캐시가 없을 때만) 띄우는 확인창.
+ * 본문 키워드 인덱스를 처음 만들기 직전(디스크 캐시가 없거나 대부분의 노트가 바뀌었을 때만) 띄우는 확인창.
  * 저사양 PC·클라우드 동기화 중인 볼트에서 3만 파일 읽기가 실수로 시작되는 일을 막는다.
  * Esc·바깥 클릭·닫기 버튼은 모두 취소로 처리한다.
  */
@@ -25,10 +25,10 @@ export class ConfirmBuildModal extends Modal {
     this.titleEl.setText("본문 인덱스를 만들까요?");
     const { contentEl } = this;
     contentEl.createEl("p", {
-      text: `구절 노트 ${this.fileCount.toLocaleString()}개를 읽어 본문 검색 인덱스를 만듭니다. 처음 한 번만 걸리며 보통 수십 초, 사양이 낮은 PC나 클라우드 동기화 중인 볼트에서는 수 분이 걸릴 수 있습니다.`,
+      text: `구절 노트 ${this.fileCount.toLocaleString()}개를 읽어 본문 검색 인덱스를 만듭니다. 보통 수십 초, 사양이 낮은 PC나 클라우드 동기화 중인 볼트에서는 수 분이 걸릴 수 있습니다.`,
     });
     contentEl.createEl("p", {
-      text: "만드는 동안에도 옵시디언은 계속 쓸 수 있고, 이후에는 캐시로 바로 검색됩니다.",
+      text: "만드는 동안에도 옵시디언은 계속 쓸 수 있습니다. 한 번 만들어 두면 저장되어, 다음부터는 바뀐 노트만 다시 읽고 바로 검색됩니다(다시 묻지 않습니다).",
     });
     contentEl.createEl("p", {
       cls: "bible-verse-confirm-build-hint",

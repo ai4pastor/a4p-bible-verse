@@ -1,6 +1,7 @@
 import { App, Platform, TAbstractFile, TFile } from "obsidian";
 import { BibleData } from "./bible-data";
 import { BOOK_BY_ABBREV, BookInfo } from "./books";
+import { REFRESH_CONFIRM_LIMIT, planIndexRefresh } from "./index-refresh";
 import { extractVerseTexts } from "./note-parser";
 import { isUnderFolder, normalizeFolderPath } from "./paths";
 import { normalizeText } from "./search";
@@ -11,8 +12,9 @@ import { VERSE_FILE_RE, nfc } from "./verse-files";
  * 본문 키워드 검색용 전체 구절 인덱스.
  *
  * - lazy 빌드: 첫 키워드 검색 시 ensureBuilt() 호출 (참조 검색에는 비용 0)
- * - 디스크 캐시: {플러그인 폴더}/verse-index.json — 파일 수·최종 수정시각이
- *   일치하면 재시작 후에도 전체 읽기 없이 ~1초 내 로드
+ * - 디스크 캐시: {플러그인 폴더}/verse-index.json — 재시작 후에도 전체 읽기 없이 ~1초 내 로드.
+ *   노트마다 수정 시각을 견주어 **바뀐 절만 다시 읽는다**(index-refresh.ts). 예전에는 구절 노트가
+ *   하나만 바뀌어도 캐시 전체를 버려, 켤 때마다 「인덱스를 만들까요?」가 떴다
  * - 세션 내 증분 갱신: vault 파일 이벤트로 해당 절만 재파싱
  */
 
@@ -20,7 +22,11 @@ import { VERSE_FILE_RE, nfc } from "./verse-files";
 // (구약/신약 분리 후에는 biblePath에 두 루트를 "\n"으로 이어 기록 — 값이 달라지면 자동 재빌드)
 // v3: 파서가 제목 무관 — 본문 섹션의 모든 [!quote] 콜아웃을 제목 그대로 담고, 콜아웃 경계 수정.
 // 역본 목록은 UI 어휘라 캐시 키에 넣지 않는다 (목록을 바꿔도 재빌드 없음).
+// 0.16.1: 항목마다 mtime을 더했지만 버전은 그대로 — 옛 캐시는 maxMtime을 기준으로 이어 쓰고(다시 만들지 않음),
+// 옛 판 플러그인이 새 캐시를 읽어도 덤으로 든 필드는 무시한다.
 const SCHEMA_VERSION = 3;
+/** 캐시를 이어 쓴 뒤 다시 저장하기까지 기다리는 시간 — 첫 검색 결과가 뜬 다음에 쓴다(30MB 쓰기) */
+const SAVE_DELAY_MS = 3000;
 /** 청크 크기 — 청크마다 이벤트 루프에 양보해 UI 프리즈를 막는다 */
 const CHUNK_SIZE = 200;
 
@@ -82,9 +88,10 @@ export class VerseIndex {
   }
 
   /**
-   * 인덱스를 준비시킨다 (디스크 캐시 로드 또는 전체 빌드).
+   * 인덱스를 준비시킨다 (디스크 캐시를 이어 쓰거나 전체 빌드).
    * 성공 시 null, 실패·취소 시 사용자 안내 문구(한국어)를 반환한다 (취소는 BUILD_CANCELLED).
-   * confirmFullBuild가 있으면 디스크 캐시가 없어 전체 읽기가 필요할 때만 호출해 승인을 받는다.
+   * confirmFullBuild가 있으면 많이 읽어야 할 때만(캐시가 없거나 바뀐 노트가 REFRESH_CONFIRM_LIMIT를
+   * 넘을 때) 읽을 노트 수를 넘겨 승인을 받는다 — 바뀐 노트 몇 개를 다시 읽는 일은 묻지 않는다.
    * 동시 호출은 진행 중인 빌드를 공유한다 (single-flight).
    */
   ensureBuilt(
@@ -129,29 +136,45 @@ export class VerseIndex {
       maxMtime: files.reduce((max, f) => Math.max(max, f.file.stat.mtime), 0),
     };
 
-    if (await this.loadCache(meta)) return null;
+    // 저장해 둔 인덱스가 있으면 그대로인 절은 그것을 쓰고, 바뀌었거나 새로 생긴 절만 읽는다
+    const cached = await this.readCache(meta);
+    const plan = cached
+      ? planIndexRefresh(
+          files.map((f) => ({ path: f.file.path, mtime: f.file.stat.mtime })),
+          cached.entries,
+          cached.maxMtime,
+        )
+      : null;
+    const toRead = plan ? plan.toRead : files.map((_, i) => i);
 
-    // 캐시가 없어 3만 파일을 실제로 읽어야 할 때만 사용자 승인 (저사양 PC·동기화 중 볼트 보호)
-    if (confirmFullBuild && !(await confirmFullBuild(files.length))) return BUILD_CANCELLED;
+    // 많이 읽어야 할 때만 사용자 승인 (저사양 PC·동기화 중 볼트 보호) — 캐시가 없거나,
+    // 패키지를 새로 깔아 대부분이 바뀐 경우. 노트 몇 개가 바뀐 것은 묻지 않고 조용히 다시 읽는다
+    const heavy = !plan || toRead.length > REFRESH_CONFIRM_LIMIT;
+    if (heavy && confirmFullBuild && !(await confirmFullBuild(toRead.length))) {
+      return BUILD_CANCELLED;
+    }
 
-    const entries: IndexEntry[] = [];
-    for (let i = 0; i < files.length; i += CHUNK_SIZE) {
-      const chunk = files.slice(i, i + CHUNK_SIZE);
-      const parsed = await Promise.all(
-        chunk.map(async ({ file, book, chapter, verse }) => {
+    const entries: Array<IndexEntry | null> = plan ? plan.kept : files.map(() => null);
+    for (let i = 0; i < toRead.length; i += CHUNK_SIZE) {
+      const chunk = toRead.slice(i, i + CHUNK_SIZE);
+      await Promise.all(
+        chunk.map(async (at) => {
+          const { file, book, chapter, verse } = files[at];
+          const mtime = file.stat.mtime; // 읽기 전에 적는다 — 읽는 사이 바뀌면 다음에 다시 읽게
           const content = await this.app.vault.cachedRead(file);
-          return this.toEntry(book, chapter, verse, file.path, content);
+          entries[at] = this.toEntry(book, chapter, verse, file.path, content, mtime);
         }),
       );
-      entries.push(...parsed);
-      onProgress?.(Math.min(i + CHUNK_SIZE, files.length), files.length);
+      // 바뀐 노트 몇 개를 읽는 동안에는 진행률을 띄우지 않는다 (금방 끝난다)
+      if (heavy) onProgress?.(Math.min(i + CHUNK_SIZE, toRead.length), toRead.length);
       await yieldToUI();
     }
 
-    this._entries = entries;
+    this._entries = entries.filter((e): e is IndexEntry => e !== null);
     this._status = "ready";
-    // 저장은 비동기로 — 첫 검색 응답을 캐시 쓰기(수십 MB)로 지연시키지 않는다
-    void this.saveCache(meta, entries);
+    // 달라진 것이 있을 때만 다시 저장 — 비동기로, 첫 검색 응답을 캐시 쓰기(수십 MB)로 지연시키지 않는다
+    const changed = !plan || toRead.length > 0 || plan.removed > 0 || plan.upgraded > 0;
+    if (changed) this.scheduleSave(meta);
     return null;
   }
 
@@ -161,6 +184,7 @@ export class VerseIndex {
     verse: number,
     path: string,
     content: string,
+    mtime: number,
   ): IndexEntry {
     const texts = extractVerseTexts(content);
     for (const key of Object.keys(texts) as Version[]) {
@@ -175,32 +199,45 @@ export class VerseIndex {
       linkTarget: `${book.abbrev}${chapter}_${verse}`,
       path,
       texts,
+      mtime,
     };
   }
 
   // ── 디스크 캐시 ────────────────────────────────────────
 
-  private async loadCache(meta: CacheMeta): Promise<boolean> {
+  /**
+   * 저장해 둔 인덱스를 읽는다 — 같은 성경 폴더 · 같은 형식일 때만 쓴다(없거나 다르면 null = 전체 빌드).
+   * 파일 수·수정 시각이 달라도 버리지 않는다 — 무엇을 다시 읽을지는 planIndexRefresh가 정한다.
+   */
+  private async readCache(meta: CacheMeta): Promise<{ entries: IndexEntry[]; maxMtime: number } | null> {
     try {
       const adapter = this.app.vault.adapter;
-      if (!(await adapter.exists(this.cacheFilePath))) return false;
+      if (!(await adapter.exists(this.cacheFilePath))) return null;
       const raw = JSON.parse(await adapter.read(this.cacheFilePath)) as Partial<CacheFile>;
       if (
         raw.schemaVersion !== meta.schemaVersion ||
         raw.biblePath !== meta.biblePath ||
-        raw.fileCount !== meta.fileCount ||
-        raw.maxMtime !== meta.maxMtime ||
         !Array.isArray(raw.entries)
       ) {
-        return false;
+        return null;
       }
-      this._entries = raw.entries as IndexEntry[];
-      this._status = "ready";
-      return true;
+      return {
+        entries: raw.entries as IndexEntry[],
+        maxMtime: typeof raw.maxMtime === "number" ? raw.maxMtime : 0,
+      };
     } catch (e) {
       console.warn("[a4p-bible-verse] 인덱스 캐시 로드 실패 — 다시 생성합니다", e);
-      return false;
+      return null;
     }
+  }
+
+  /** 잠시 뒤 지금 인덱스를 저장한다 — 그새 설정이 바뀌어 인덱스를 비웠으면 쓰지 않는다 */
+  private scheduleSave(meta: CacheMeta) {
+    window.setTimeout(() => {
+      if (this._status !== "ready") return;
+      if (meta.biblePath !== this.basePaths().join("\n")) return;
+      void this.saveCache(meta, this._entries);
+    }, SAVE_DELAY_MS);
   }
 
   private async saveCache(meta: CacheMeta, entries: IndexEntry[]): Promise<void> {
@@ -252,8 +289,9 @@ export class VerseIndex {
   private async addOrUpdate(file: TFile): Promise<void> {
     const parsed = this.parseVersePath(file.path);
     if (!parsed) return;
+    const mtime = file.stat.mtime;
     const content = await this.app.vault.cachedRead(file);
-    const entry = this.toEntry(parsed.book, parsed.chapter, parsed.verse, file.path, content);
+    const entry = this.toEntry(parsed.book, parsed.chapter, parsed.verse, file.path, content, mtime);
     const existing = this._entries.findIndex((e) => e.path === file.path);
     if (existing !== -1) {
       this._entries[existing] = entry;
