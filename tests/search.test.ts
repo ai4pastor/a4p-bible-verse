@@ -3,6 +3,7 @@ import {
   bigramOverlap,
   indexCoverage,
   normalizeText,
+  parseQuery,
   searchVerses,
   tokenize,
 } from "../src/search";
@@ -206,5 +207,79 @@ describe("indexCoverage", () => {
 
   it("빈 인덱스는 둘 다 false", () => {
     expect(indexCoverage([])).toEqual({ 구약: false, 신약: false });
+  });
+});
+
+describe("parseQuery — 따옴표 구절 · 문장부호", () => {
+  it("따옴표로 묶은 구절은 띄어쓰기째 한 토큰", () => {
+    expect(parseQuery('"하늘과 땅을"')).toEqual({ tokens: ["하늘과 땅을"], phrase: true });
+  });
+  it("둥근 따옴표 · 닫지 않은 따옴표도 구절", () => {
+    expect(parseQuery("“하늘과 땅을”").tokens).toEqual(["하늘과 땅을"]);
+    expect(parseQuery('"하늘과 땅').tokens).toEqual(["하늘과 땅"]);
+    expect(parseQuery('"하늘과 땅').phrase).toBe(true);
+  });
+  it("구절과 낱말을 섞어 쓸 수 있다", () => {
+    expect(parseQuery('태초에 "하늘과  땅을" 만드셨다')).toEqual({
+      tokens: ["하늘과 땅을", "태초에", "만드셨다"],
+      phrase: true,
+    });
+  });
+  it("빈 따옴표는 구절이 아니다", () => {
+    expect(parseQuery('""')).toEqual({ tokens: [], phrase: false });
+    expect(parseQuery('사랑 ""')).toEqual({ tokens: ["사랑"], phrase: false });
+  });
+  it("낱말 앞뒤 문장부호는 뗀다 — 쉼표로 나눠 쳐도 찾는다", () => {
+    expect(tokenize("믿음, 소망, 사랑")).toEqual(["믿음", "소망", "사랑"]);
+    expect(tokenize("(사랑)")).toEqual(["사랑"]);
+    expect(tokenize(", .")).toEqual([]);
+  });
+  it("낱말 가운데 문장부호는 그대로", () => {
+    expect(tokenize("god's")).toEqual(["god's"]);
+  });
+  it("끝에 붙은 낱자(치는 중)는 뗀다", () => {
+    expect(tokenize("사랑ㅎ")).toEqual(["사랑"]);
+    expect(tokenize("사랑 ㅇ")).toEqual(["사랑"]);
+    expect(tokenize("ㅅ")).toEqual([]);
+  });
+  it("같은 낱말을 두 번 쳐도 한 번만", () => {
+    expect(tokenize("사랑 사랑")).toEqual(["사랑"]);
+  });
+});
+
+describe("searchVerses — 따옴표 구절 검색", () => {
+  it("그 말이 그대로 든 절만 찾는다", () => {
+    const out = searchVerses(ENTRIES, '"하나님은 사랑"', OPTS);
+    expect(out.phrase).toBe(true);
+    expect(out.hits.map((h) => h.entry.linkTarget)).toEqual(["요일4_8"]);
+    expect(out.hits[0].tier).toBe("exact");
+  });
+  it("따옴표 없이는 낱말이 떨어져 있어도 찾는다 (비교)", () => {
+    const out = searchVerses(ENTRIES, "하나님 사랑", OPTS);
+    expect(out.phrase).toBe(false);
+    expect(out.hits.filter((h) => h.tier === "exact").map((h) => h.entry.linkTarget)).toEqual([
+      "요3_16",
+      "요일4_8",
+    ]);
+  });
+  it("유사 결과 · 오타 보정을 하지 않는다", () => {
+    // 따옴표 없이는 「세상을」만 든 절이 유사 결과로 붙는다
+    expect(searchVerses(ENTRIES, "세상을 목자시니", OPTS).hits.length).toBeGreaterThan(0);
+    const out = searchVerses(ENTRIES, '"세상을 목자시니"', OPTS);
+    expect(out.hits).toEqual([]);
+    expect(out.partialTotal).toBe(0);
+  });
+  it("구절 + 낱말 — 둘 다 든 절만", () => {
+    const out = searchVerses(ENTRIES, '"하나님이" 외아들을', OPTS);
+    expect(out.hits.map((h) => h.entry.linkTarget)).toEqual(["요3_16"]);
+  });
+  it("구절 전체가 하이라이트 범위 하나", () => {
+    const [hit] = searchVerses(ENTRIES, '"하늘과 땅을"', OPTS).hits;
+    const [s, e] = hit.matchedRanges[0];
+    expect(hit.entry.texts["새번역"]!.slice(s, e)).toBe("하늘과 땅을");
+  });
+  it("영문 구절은 대소문자 무시", () => {
+    const out = searchVerses(ENTRIES, '"god so LOVED"', { versions: ["NIV"] });
+    expect(out.hits.map((h) => h.entry.linkTarget)).toEqual(["요3_16"]);
   });
 });

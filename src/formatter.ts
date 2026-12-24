@@ -12,6 +12,8 @@ export interface FormatOptions {
   format?: InsertFormat;
   /** true(기본): 병합 시 절마다 줄바꿈, false: 절 번호 링크와 함께 한 문단으로 이어 붙임 */
   verseNewline?: boolean;
+  /** 장을 넘는 범위(요3:36-4:2)에서 일부 절만 골랐다 — 머리줄을 「3:36, 4:2」처럼 장마다 적는다 */
+  partial?: boolean;
 }
 
 const oneLine = (t: string) => t.replace(/\s*\n\s*/g, " ").trim();
@@ -48,6 +50,17 @@ function headerLabel(opts: FormatOptions, verses: VerseData[]): string {
     return `${opts.bookName} ${opts.chapter}${unit}`;
   }
   if (isMultiChapter(verses)) {
+    if (opts.partial) {
+      // 장을 넘는 범위에서 일부만 골랐다 — 「3:36-4:2」가 아니라 장마다 고른 절을 적는다(3:36, 4:2)
+      const byChapter = new Map<number, number[]>();
+      for (const v of verses) {
+        const list = byChapter.get(v.chapter);
+        if (list) list.push(v.verse);
+        else byChapter.set(v.chapter, [v.verse]);
+      }
+      const parts = Array.from(byChapter, ([ch, nums]) => `${ch}:${verseRuns(nums)}`);
+      return `${opts.bookName} ${parts.join(", ")}`;
+    }
     const first = verses[0];
     const last = verses[verses.length - 1];
     return `${opts.bookName} ${first.chapter}:${first.verse}-${last.chapter}:${last.verse}`;
@@ -181,4 +194,73 @@ export function formatVerses(verses: VerseData[], opts: FormatOptions): string {
     }
   }
   return lines.join("\n") + "\n";
+}
+
+/** 여러 참조 삽입의 한 조각 — 참조 하나(또는 합쳐진 같은 장의 참조들)에서 고른 절 */
+export interface RefSegment {
+  bookName: string;
+  chapter: number;
+  /** 장 전체를 청했고 그 장의 절을 모두 골랐다 — 머리줄이 「시편 23편」 */
+  wholeChapter: boolean;
+  /** 이 참조의 절 가운데 일부만 골랐다 (장을 넘는 범위의 머리줄에 쓴다) */
+  partial?: boolean;
+  verses: VerseData[];
+}
+
+const inOneChapter = (seg: RefSegment) => seg.verses.every((v) => v.chapter === seg.verses[0].chapter);
+
+/**
+ * 연달아 나온 같은 책 · 같은 장의 조각을 하나로 — 「마5:3,5,7-9」가 콜아웃 세 개가 아니라
+ * 「마태복음 5:3, 5, 7-9」 하나가 된다. 절은 번호 순 · 겹친 절은 한 번만. 장 경계를 넘는 조각과
+ * 떨어져 있는(사이에 다른 참조가 낀) 조각은 합치지 않는다 — 입력한 순서를 지킨다.
+ */
+export function mergeSegments(segments: RefSegment[]): RefSegment[] {
+  const out: RefSegment[] = [];
+  for (const seg of segments) {
+    if (seg.verses.length === 0) continue;
+    const last = out[out.length - 1];
+    if (
+      last &&
+      last.bookName === seg.bookName &&
+      inOneChapter(last) &&
+      inOneChapter(seg) &&
+      last.verses[0].chapter === seg.verses[0].chapter
+    ) {
+      const seen = new Set(last.verses.map((v) => v.linkTarget));
+      const verses = last.verses.concat(seg.verses.filter((v) => !seen.has(v.linkTarget)));
+      verses.sort((a, b) => a.verse - b.verse);
+      out[out.length - 1] = {
+        bookName: last.bookName,
+        chapter: last.chapter,
+        wholeChapter: last.wholeChapter || seg.wholeChapter,
+        verses,
+      };
+      continue;
+    }
+    out.push({ ...seg, verses: seg.verses.slice() });
+  }
+  return out;
+}
+
+/**
+ * 조각들을 삽입용(콜아웃·일반 텍스트) 또는 복사용(플레인) 글로 — 조각마다 블록 하나, 빈 줄로 잇는다.
+ * 조각이 하나면 formatVerses / formatPlainVerses를 그대로 부른 것과 같다.
+ */
+export function formatSegments(
+  segments: RefSegment[],
+  opts: Omit<FormatOptions, "bookName" | "chapter" | "wholeChapter" | "partial">,
+  kind: "insert" | "plain",
+): string {
+  return mergeSegments(segments)
+    .map((seg) => {
+      const full = {
+        ...opts,
+        bookName: seg.bookName,
+        chapter: seg.chapter,
+        wholeChapter: seg.wholeChapter,
+        partial: seg.partial,
+      };
+      return kind === "plain" ? formatPlainVerses(seg.verses, full) : formatVerses(seg.verses, full);
+    })
+    .join("\n");
 }

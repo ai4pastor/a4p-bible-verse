@@ -9,6 +9,8 @@ import { IndexEntry, Version } from "./types";
  *  2) partial — 토큰이 2개 이상이고 일부만 일치할 때 관련성 점수 순
  *  3) fuzzy   — 1·2가 0건일 때 문자 bigram 포함률로 근사 매칭 (오타 보정)
  *
+ * 따옴표로 묶은 구절(`"내 안에 그리스도"`)이 있으면 1단계만 — 그 말이 그대로 든 절만 찾는다.
+ *
  * 한국어는 조사·활용 변화를 부분 문자열 매칭이 흡수하므로("사랑" ⊂ "사랑하사")
  * 형태소 분석 없이 substring 매칭으로 충분하다. 32,900절 선형 스캔 ≈ 수 ms.
  */
@@ -44,6 +46,8 @@ export interface SearchOutcome {
   exactTotal: number;
   /** 유사(partial) 절 수 — 상한(partialLimit)으로 자르기 전. hits 안의 유사 결과보다 크면 잘린 것 */
   partialTotal: number;
+  /** 따옴표로 묶은 구절 검색이었다 — 유사 결과·오타 보정 없이 그 말이 그대로 든 절만 */
+  phrase: boolean;
 }
 
 /**
@@ -62,9 +66,59 @@ export function normalizeText(text: string): string {
   return text.normalize("NFC").replace(/\s+/g, " ").trim();
 }
 
-/** 질의 → 토큰: NFC, 공백 분리, 영문 소문자화 */
+/** 따옴표 — 곧은 것과 둥근 것(한글 자판·붙여넣기)을 같이 본다 */
+const QUOTE_RE = /["“”„‟＂]/;
+const QUOTED_RE = /["“”„‟＂]([^"“”„‟＂]*)["“”„‟＂]?/g;
+/** 낱말 앞뒤에 붙은 문장부호 — 「믿음, 소망, 사랑」처럼 쉼표로 나눠 쳐도 찾게 한다 */
+const EDGE_PUNCT_RE = /^[\s,.;:!?·…'‘’()[\]{}<>「」『』]+|[\s,.;:!?·…'‘’()[\]{}<>「」『』]+$/g;
+
+export interface ParsedQuery {
+  /** 찾을 말 — 따옴표로 묶은 구절은 띄어쓰기째 한 토큰 */
+  tokens: string[];
+  /**
+   * 따옴표로 묶은 구절이 있다 — 그 말이 **그대로** 든 절만 찾는다
+   * (일부 단어만 든 유사 결과·오타 보정 없음)
+   */
+  phrase: boolean;
+}
+
+/**
+ * 질의 → 토큰. NFC · 영문 소문자화 · 공백 분리 · 낱말 앞뒤 문장부호 떼기.
+ * `"내 안에 그리스도"`처럼 따옴표로 묶으면 그 구절이 통째로 한 토큰이 된다(닫는 따옴표가 없어도 끝까지).
+ */
+export function parseQuery(query: string): ParsedQuery {
+  const text = query.normalize("NFC").toLowerCase();
+  const tokens: string[] = [];
+  // 끝에 붙은 낱자(「사랑ㅎ」 — 한글을 치는 중)는 뗀다: 본문에 낱자는 없으니, 글자가 완성될 때까지 앞 낱말로 찾는다
+  const add = (raw: string) => {
+    const t = raw.replace(/[ㄱ-ㅎㅏ-ㅣ]+$/, "").trim();
+    if (t && !tokens.includes(t)) tokens.push(t);
+  };
+  if (!QUOTE_RE.test(text)) {
+    for (const raw of text.split(/\s+/)) add(raw.replace(EDGE_PUNCT_RE, ""));
+    return { tokens, phrase: false };
+  }
+  let phrase = false;
+  let rest = "";
+  let pos = 0;
+  QUOTED_RE.lastIndex = 0;
+  for (let m = QUOTED_RE.exec(text); m; m = QUOTED_RE.exec(text)) {
+    rest += text.slice(pos, m.index) + " ";
+    pos = m.index + m[0].length;
+    const inner = m[1].replace(/\s+/g, " ").trim();
+    if (inner) {
+      add(inner);
+      phrase = true;
+    }
+  }
+  rest += text.slice(pos);
+  for (const raw of rest.split(/\s+/)) add(raw.replace(EDGE_PUNCT_RE, ""));
+  return { tokens, phrase };
+}
+
+/** 질의 → 토큰 (parseQuery의 tokens) */
 export function tokenize(query: string): string[] {
-  return query.normalize("NFC").toLowerCase().split(/\s+/).filter(Boolean);
+  return parseQuery(query).tokens;
 }
 
 /** 문자열의 문자 bigram 집합 */
@@ -143,10 +197,10 @@ export function searchVerses(
   query: string,
   opts: SearchOptions,
 ): SearchOutcome {
-  const tokens = tokenize(query);
+  const { tokens, phrase } = parseQuery(query);
   const partialLimit = opts.partialLimit ?? DEFAULT_PARTIAL_LIMIT;
   if (tokens.length === 0 || opts.versions.length === 0) {
-    return { hits: [], exactTotal: 0, partialTotal: 0 };
+    return { hits: [], exactTotal: 0, partialTotal: 0, phrase };
   }
   const hasAscii = tokens.some((t) => /[a-z]/.test(t));
 
@@ -182,8 +236,8 @@ export function searchVerses(
     if (hit.tier === "exact") {
       exactTotal++;
       exact.push(hit); // entries가 정경 순이므로 그대로 정렬됨 — 잘림 없음
-    } else if (tokens.length >= 2) {
-      partial.push(hit);
+    } else if (tokens.length >= 2 && !phrase) {
+      partial.push(hit); // 따옴표 구절 검색은 그 말이 그대로 든 절만 — 유사 결과 없음
     }
   }
 
@@ -193,10 +247,10 @@ export function searchVerses(
     hits = exact.concat(partial.slice(0, partialLimit));
   }
 
-  if (hits.length === 0) {
+  if (hits.length === 0 && !phrase) {
     hits = fuzzySearch(entries, tokens, opts.versions, hasAscii);
   }
-  return { hits, exactTotal, partialTotal: partial.length };
+  return { hits, exactTotal, partialTotal: partial.length, phrase };
 }
 
 /** exact·partial 0건일 때만 도는 오타 보정 폴백 — 질의 bigram 포함률 기준 */
@@ -207,8 +261,12 @@ function fuzzySearch(
   hasAscii: boolean,
 ): SearchHit[] {
   const queryJoined = tokens.join("");
-  const qSet = bigrams(queryJoined);
-  if (qSet.size === 0) return [];
+  // 치는 중인 낱자(「사랑ㅎ」)는 오타가 아니다 — 글자가 완성될 때까지 기다린다(조합 중 매 입력마다 전체를 훑지 않게)
+  if (/[ㄱ-ㅎㅏ-ㅣ]/.test(queryJoined)) return [];
+  const qGrams = Array.from(bigrams(queryJoined));
+  if (qGrams.length === 0) return [];
+  // 임계값을 넘으려면 있어야 하는 bigram 수 — 못 채울 것이 분명해지면 그 절은 그만 본다
+  const need = Math.ceil(qGrams.length * FUZZY_THRESHOLD);
 
   const hits: SearchHit[] = [];
   for (const entry of entries) {
@@ -218,16 +276,13 @@ function fuzzySearch(
       const text = entry.texts[v];
       if (!text) continue;
       const hay = hasAscii ? text.toLowerCase() : text;
-      // 대상 bigram을 만들며 질의 집합과 교차 계수 (절당 1패스)
-      const seen = new Set<string>();
+      // 질의 bigram(몇 개뿐)만 절에서 찾는다 — 절마다 bigram 집합을 만들던 것보다 한 자릿수 빠르다
       let inter = 0;
-      for (let i = 0; i < hay.length - 1; i++) {
-        const g = hay.slice(i, i + 2);
-        if (seen.has(g)) continue;
-        seen.add(g);
-        if (qSet.has(g)) inter++;
+      for (let i = 0; i < qGrams.length; i++) {
+        if (hay.includes(qGrams[i])) inter++;
+        else if (inter + (qGrams.length - 1 - i) < need) break;
       }
-      const score = inter / qSet.size;
+      const score = inter / qGrams.length;
       if (score > bestScore) {
         bestScore = score;
         bestVersion = v;

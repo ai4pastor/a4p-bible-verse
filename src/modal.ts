@@ -10,14 +10,21 @@ import {
   TFolder,
 } from "obsidian";
 import { BibleData, LoadResult } from "./bible-data";
-import { formatPlainVerses, formatVerses, groupForInsert } from "./formatter";
+import {
+  RefSegment,
+  formatPlainVerses,
+  formatSegments,
+  formatVerses,
+  groupForInsert,
+} from "./formatter";
 import type BibleVersePlugin from "./main";
 import { extractHeadingSection, stripAnnotations } from "./note-parser";
 import {
   formatReference,
+  formatReferenceList,
   parseBookOnly,
   parseLinkTarget,
-  parseReference,
+  parseReferenceList,
 } from "./reference-parser";
 import {
   AtlasMode,
@@ -201,6 +208,15 @@ export class VerseInsertModal extends Modal {
   private secondary: Version | null = null;
   private ref: BibleReference | null = null;
   private loaded: LoadResult | null = null;
+  /**
+   * 참조 검색의 조각 — 참조 하나에 조각 하나(「요3:16; 롬8:28」이면 둘). loaded.verses는 이 조각들의 절을
+   * 이어 놓은 것이고, 삽입·복사는 조각마다 블록을 만든다. ref는 첫 조각의 참조
+   */
+  private segments: Array<{ ref: BibleReference; verses: VerseData[] }> = [];
+  /** 절(linkTarget) → 그 절이 속한 조각의 참조 — 여러 참조일 때 줄 머리의 책 이름 */
+  private verseRef = new Map<string, BibleReference>();
+  /** 여러 참조를 치는 중인 마지막 조각(「요3:16, 롬」의 「롬」) — 상태줄 안내용 */
+  private pendingPart: string | undefined;
   /** 키워드 본문 검색 결과 — null이 아니면 키워드 모드 (참조 모드와 상호 배타) */
   private keywordHits: SearchHit[] | null = null;
   private keywordExactTotal = 0;
@@ -585,20 +601,14 @@ export class VerseInsertModal extends Modal {
       return;
     }
 
-    const parsed = parseReference(query);
+    const parsed = parseReferenceList(query);
     if (!parsed.ok) {
       // 참조 형태가 아닌 입력(예: "사랑 은혜")은 본문 키워드 검색으로 폴백
       if (parsed.kind === "unrecognized" && query.length >= 2) {
         await this.runKeywordSearch(query, id, restore);
         return;
       }
-      this.ref = null;
-      this.loaded = null;
-      this.keywordHits = null;
-      this.renderVersionBar();
-      this.setStatus(parsed.reason, "error");
-      this.clearResults();
-      this.updateInsertButton();
+      this.failReference(parsed.reason);
       return;
     }
 
@@ -606,31 +616,44 @@ export class VerseInsertModal extends Modal {
       if (id === this.requestId) this.listEl.setText("불러오는 중...");
     }, 150);
 
-    const outcome = await this.data.loadVerses(
-      parsed.ref,
-      this.plugin.settings.stripAnnotations,
-    );
+    const strip = this.plugin.settings.stripAnnotations;
+    const outcomes = await Promise.all(parsed.refs.map((ref) => this.data.loadVerses(ref, strip)));
     window.clearTimeout(loadingTimer);
     if (id !== this.requestId) return; // 더 새로운 검색이 이미 시작됨
 
-    if (!outcome.ok) {
-      this.ref = null;
-      this.loaded = null;
-      this.keywordHits = null;
-      this.renderVersionBar();
-      this.setStatus(outcome.reason, "error");
-      this.clearResults();
-      this.updateInsertButton();
+    // 참조마다 조각 하나 — 못 읽은 참조는 빼고 까닭을 상태줄에(전부 못 읽었으면 오류), 겹친 절은 처음 것만
+    const segments: Array<{ ref: BibleReference; verses: VerseData[] }> = [];
+    const notices: string[] = [];
+    const seen = new Set<string>();
+    let firstError = "";
+    outcomes.forEach((outcome, i) => {
+      const ref = parsed.refs[i];
+      if (!outcome.ok) {
+        firstError ||= outcome.reason;
+        notices.push(parsed.refs.length > 1 ? `${formatReference(ref)}: ${outcome.reason}` : outcome.reason);
+        return;
+      }
+      if (outcome.result.notice) notices.push(outcome.result.notice);
+      const verses = outcome.result.verses.filter((v) => !seen.has(v.linkTarget));
+      for (const v of verses) seen.add(v.linkTarget);
+      if (verses.length > 0) segments.push({ ref, verses });
+    });
+    if (segments.length === 0) {
+      this.failReference(firstError || "구절을 찾지 못했습니다.");
       return;
     }
 
-    this.ref = parsed.ref;
-    this.loaded = outcome.result;
+    const verses = segments.flatMap((seg) => seg.verses);
+    this.segments = segments;
+    this.verseRef = new Map(segments.flatMap((seg) => seg.verses.map((v) => [v.linkTarget, seg.ref])));
+    this.pendingPart = parsed.pending;
+    this.ref = segments[0].ref;
+    this.loaded = { verses, notice: notices.join(" · ") || undefined };
     this.keywordHits = null;
     this.resultQuery = query;
-    this.selected = new Set(outcome.result.verses.map((v) => v.linkTarget));
+    this.selected = new Set(verses.map((v) => v.linkTarget));
     this.highlight = -1;
-    const versePaths = outcome.result.verses.map((v) => v.path ?? "");
+    const versePaths = verses.map((v) => v.path ?? "");
     this.citing = this.data.citingNotes(versePaths);
     this.research = this.data.researchNotes(versePaths);
 
@@ -639,11 +662,28 @@ export class VerseInsertModal extends Modal {
     this.renderContext();
   }
 
+  /** 참조 검색 실패 — 결과를 비우고 까닭을 상태줄에 */
+  private failReference(reason: string) {
+    this.ref = null;
+    this.loaded = null;
+    this.segments = [];
+    this.keywordHits = null;
+    this.renderVersionBar();
+    this.setStatus(reason, "error");
+    this.clearResults();
+    this.updateInsertButton();
+  }
+
+  /** 지금 참조 결과의 이름 — 「요한복음 3:16」 · 여러 참조면 「요한복음 3:16 · 로마서 8:28」 */
+  private refLabel(): string {
+    return formatReferenceList(this.segments.map((seg) => seg.ref));
+  }
+
   /** 참조 모드 상태줄 — 불러온 절 전부에 현재 역본 본문이 없으면 원인을 안내한다 */
   private renderReferenceStatus() {
     if (!this.ref || !this.loaded) return;
     const { verses, notice } = this.loaded;
-    const label = formatReference(this.ref);
+    const label = this.refLabel();
     if (verses.length > 0 && !verses.some((v) => v.texts[this.version])) {
       this.setStatus(
         `${label} — 이 구절 노트에 '${this.version}' 콜아웃이 없습니다. Tab으로 다른 역본을 보세요.`,
@@ -652,7 +692,12 @@ export class VerseInsertModal extends Modal {
       return;
     }
     const noticeText = notice ? ` — ${notice}` : "";
-    this.setStatus(`${label} (${verses.length}절)${noticeText}`, notice ? "warn" : "ok");
+    // 여러 참조를 치는 중 — 마지막 조각이 아직 참조가 아니면 앞의 것만 보여 주고 있다고 알린다
+    const pendingText = this.pendingPart ? ` · 「${this.pendingPart}」 입력 중` : "";
+    this.setStatus(
+      `${label} (${verses.length}절)${noticeText}${pendingText}`,
+      notice ? "warn" : "ok",
+    );
   }
 
   /**
@@ -734,19 +779,29 @@ export class VerseInsertModal extends Modal {
         ? ` (${missingTestament[0]} 구절 미등록 — 등록된 범위에서만 검색됩니다)`
         : "";
     const hits = outcome.hits;
+    // 따옴표 구절 검색은 검색어에 이미 따옴표가 있다 — 한 번 더 감싸지 않는다
+    const shown = outcome.phrase ? query : `"${query}"`;
     if (hits.length === 0) {
-      this.setStatus(`"${query}" — 일치하는 절이 없습니다 (${scopeLabel})${coverageNote}`, "warn");
+      this.setStatus(
+        outcome.phrase
+          ? `${shown} — 이 말이 그대로 든 절이 없습니다 (${scopeLabel}) · 따옴표를 빼면 낱말이 떨어져 있는 절도 찾습니다${coverageNote}`
+          : `${shown} — 일치하는 절이 없습니다 (${scopeLabel})${coverageNote}`,
+        "warn",
+      );
     } else if (hits[0].tier === "fuzzy") {
       this.setStatus(
-        `"${query}" — 정확히 일치하는 절이 없어 비슷한 절 ${hits.length}개를 표시합니다${coverageNote}`,
+        `${shown} — 정확히 일치하는 절이 없어 비슷한 절 ${hits.length}개를 표시합니다${coverageNote}`,
         "warn",
       );
     } else {
       const exactShown = hits.filter((h) => h.tier === "exact").length;
       const partialShown = hits.length - exactShown;
       const partialLabel = partialShown > 0 ? ` · 유사 ${partialShown}절` : "";
+      // 낱말이 여럿이면 따옴표 구절 검색을 한 번 알려 준다 (유사 결과가 섞였을 때 가장 쓸모 있다)
+      const phraseTip =
+        !outcome.phrase && partialShown > 0 ? ` · "따옴표"로 묶으면 그 말 그대로만` : "";
       this.setStatus(
-        `"${query}" 본문 검색 (${scopeLabel}) — ${exactShown.toLocaleString()}절${partialLabel}${coverageNote}`,
+        `${shown} ${outcome.phrase ? "그대로 찾기" : "본문 검색"} (${scopeLabel}) — ${exactShown.toLocaleString()}절${partialLabel}${phraseTip}${coverageNote}`,
         "ok",
       );
     }
@@ -1003,7 +1058,7 @@ export class VerseInsertModal extends Modal {
     const what = this.bookView
       ? `${this.bookView.book.name} 설교`
       : this.ref && !this.keywordHits
-        ? formatReference(this.ref)
+        ? this.refLabel()
         : this.resultQuery;
     return { query: this.resultQuery, label: `${what} › ${opts.title}`, opts };
   }
@@ -1019,7 +1074,7 @@ export class VerseInsertModal extends Modal {
     } else if (this.keywordHits) {
       if (this.keywordHits.length > 0) this.plugin.rememberSearch({ query, label: query, keyword: true });
     } else if (this.ref && this.loaded && this.loaded.verses.length > 0) {
-      this.plugin.rememberSearch({ query, label: formatReference(this.ref) });
+      this.plugin.rememberSearch({ query, label: this.refLabel() });
     }
   }
 
@@ -1089,6 +1144,9 @@ export class VerseInsertModal extends Modal {
     const multiChapter = this.loaded.verses.some(
       (v) => v.chapter !== this.loaded!.verses[0].chapter,
     );
+    // 여러 참조(「요3:16; 롬8:28」)면 줄마다 책 이름까지 — 조각이 바뀌는 자리는 살짝 띄운다
+    const multiRef = this.segments.length > 1;
+    const segmentStarts = new Set(this.segments.slice(1).map((seg) => seg.verses[0]?.linkTarget));
 
     this.loaded.verses.forEach((verse, idx) => {
       const text = verse.texts[this.version];
@@ -1099,6 +1157,7 @@ export class VerseInsertModal extends Modal {
       });
 
       row.dataset.idx = String(idx);
+      if (multiRef && segmentStarts.has(verse.linkTarget)) row.addClass("is-segment-start");
 
       const checkbox = row.createEl("input", { type: "checkbox" });
       checkbox.checked = this.selected.has(verse.linkTarget) && !!text;
@@ -1107,10 +1166,18 @@ export class VerseInsertModal extends Modal {
       // 고르기는 목록의 mousedown이 한다(onListMouseDown) — click이 한 번 더 뒤집지 않게 막는다
       checkbox.addEventListener("click", (e) => e.preventDefault());
 
-      row.createSpan({
-        cls: "bible-verse-num",
-        text: multiChapter ? `${verse.chapter}:${verse.verse}` : String(verse.verse),
-      });
+      if (multiRef) {
+        const book = this.verseRef.get(verse.linkTarget)?.bookName ?? "";
+        row.createSpan({
+          cls: "bible-verse-ref",
+          text: `${book} ${verse.chapter}:${verse.verse}`,
+        });
+      } else {
+        row.createSpan({
+          cls: "bible-verse-num",
+          text: multiChapter ? `${verse.chapter}:${verse.verse}` : String(verse.verse),
+        });
+      }
       row.createSpan({
         cls: "bible-verse-text",
         text: text ? text.replace(/\s*\n\s*/g, " ") : `(${this.version} 본문 없음)`,
@@ -2314,6 +2381,34 @@ export class VerseInsertModal extends Modal {
       .join("\n");
   }
 
+  /**
+   * 참조 결과에서 고른 절 → 삽입용·복사용 글. 조각(참조)마다 블록 하나 — 같은 책 · 같은 장이 연달아 있으면
+   * 하나로 합친다(「마5:3,5,7」 → 「마태복음 5:3, 5, 7」). 장 전체를 청해 그 장을 모두 골랐으면 머리줄이 「시편 23편」
+   */
+  private formatRefBlock(verses: VerseData[], kind: "insert" | "plain"): string {
+    const picked = new Set(verses.map((v) => v.linkTarget));
+    const segments: RefSegment[] = this.segments.map((seg) => {
+      const own = seg.verses.filter((v) => picked.has(v.linkTarget));
+      return {
+        bookName: seg.ref.bookName,
+        chapter: seg.ref.chapter,
+        wholeChapter: seg.ref.verseStart === undefined && own.length === seg.verses.length,
+        partial: own.length !== seg.verses.length,
+        verses: own,
+      };
+    });
+    return formatSegments(
+      segments,
+      {
+        version: this.version,
+        secondaryVersion: this.secondary ?? undefined,
+        format: this.plugin.settings.insertFormat,
+        verseNewline: this.plugin.settings.verseNewline,
+      },
+      kind,
+    );
+  }
+
   private insertSelected(close: boolean) {
     const editor = this.requireEditor();
     if (!editor) return;
@@ -2335,17 +2430,7 @@ export class VerseInsertModal extends Modal {
       new Notice("삽입할 절이 없습니다.");
       return;
     }
-    const wholeChapter =
-      this.ref.verseStart === undefined && verses.length === this.loaded.verses.length;
-    const block = formatVerses(verses, {
-      bookName: this.ref.bookName,
-      chapter: this.ref.chapter,
-      version: this.version,
-      secondaryVersion: this.secondary ?? undefined,
-      wholeChapter,
-      format: this.plugin.settings.insertFormat,
-      verseNewline: this.plugin.settings.verseNewline,
-    });
+    const block = this.formatRefBlock(verses, "insert");
     if (!insertBlock(this.app, block, editor)) return;
     this.rememberCurrent();
     if (close) this.close();
@@ -2370,16 +2455,7 @@ export class VerseInsertModal extends Modal {
       new Notice("복사할 절이 없습니다.");
       return;
     }
-    const wholeChapter =
-      this.ref.verseStart === undefined && verses.length === this.loaded.verses.length;
-    const text = formatPlainVerses(verses, {
-      bookName: this.ref.bookName,
-      chapter: this.ref.chapter,
-      version: this.version,
-      secondaryVersion: this.secondary ?? undefined,
-      wholeChapter,
-    });
-    await navigator.clipboard.writeText(text);
+    await navigator.clipboard.writeText(this.formatRefBlock(verses, "plain"));
     this.rememberCurrent();
     new Notice("클립보드에 복사됨 (플레인 텍스트)");
   }
@@ -2411,18 +2487,11 @@ export class VerseInsertModal extends Modal {
       new Notice(`이 절에는 ${this.version} 본문이 없습니다.`);
       return;
     }
-    const block = formatVerses([verse], {
-      bookName: this.ref.bookName,
-      chapter: this.ref.chapter,
-      version: this.version,
-      secondaryVersion: this.secondary ?? undefined,
-      wholeChapter: false,
-      format: this.plugin.settings.insertFormat,
-      verseNewline: this.plugin.settings.verseNewline,
-    });
+    const block = this.formatRefBlock([verse], "insert");
     if (!insertBlock(this.app, block, editor)) return;
     this.rememberCurrent();
-    new Notice(`${this.ref.bookName} ${verse.chapter}:${verse.verse} 삽입됨 (${this.version})`);
+    const bookName = this.verseRef.get(verse.linkTarget)?.bookName ?? this.ref.bookName;
+    new Notice(`${bookName} ${verse.chapter}:${verse.verse} 삽입됨 (${this.version})`);
     this.focusInput();
   }
 }

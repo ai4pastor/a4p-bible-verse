@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { formatPlainVerses, formatVerses, groupForInsert, verseRuns } from "../src/formatter";
+import {
+  RefSegment,
+  formatPlainVerses,
+  formatSegments,
+  formatVerses,
+  groupForInsert,
+  mergeSegments,
+  verseRuns,
+} from "../src/formatter";
 import { VerseData } from "../src/types";
 
 const verse = (n: number, text: string): VerseData => ({
@@ -358,5 +366,90 @@ describe("groupForInsert — 키워드 결과 그룹핑", () => {
   });
   it("빈 입력은 빈 그룹", () => {
     expect(groupForInsert([])).toEqual([]);
+  });
+});
+
+describe("mergeSegments / formatSegments — 여러 참조 삽입", () => {
+  const v = (abbrev: string, chapter: number, n: number): VerseData => ({
+    chapter,
+    verse: n,
+    linkTarget: `${abbrev}${chapter}_${n}`,
+    texts: { 새번역: `${abbrev}${chapter}:${n} 본문` },
+  });
+  const seg = (bookName: string, abbrev: string, chapter: number, nums: number[]): RefSegment => ({
+    bookName,
+    chapter,
+    wholeChapter: false,
+    verses: nums.map((n) => v(abbrev, chapter, n)),
+  });
+  const opts = { version: "새번역" as const };
+
+  it("조각이 하나면 formatVerses와 같다", () => {
+    const one = seg("요한복음", "요", 3, [16, 17]);
+    expect(formatSegments([one], opts, "insert")).toBe(
+      formatVerses(one.verses, { ...opts, bookName: "요한복음", chapter: 3, wholeChapter: false }),
+    );
+    expect(formatSegments([one], opts, "plain")).toBe(
+      formatPlainVerses(one.verses, { ...opts, bookName: "요한복음", chapter: 3, wholeChapter: false }),
+    );
+  });
+  it("연달아 나온 같은 장은 하나로 — 마5:3,5,7-9", () => {
+    const merged = mergeSegments([
+      seg("마태복음", "마", 5, [3]),
+      seg("마태복음", "마", 5, [5]),
+      seg("마태복음", "마", 5, [7, 8, 9]),
+    ]);
+    expect(merged).toHaveLength(1);
+    expect(merged[0].verses.map((x) => x.verse)).toEqual([3, 5, 7, 8, 9]);
+    const block = formatSegments(merged, opts, "insert");
+    expect(block.split("\n")[0]).toBe("> [!quote] [[마5_3|마태복음 5:3, 5, 7-9]] (새번역)");
+  });
+  it("절은 번호 순 · 겹친 절은 한 번만", () => {
+    const merged = mergeSegments([seg("마태복음", "마", 5, [7, 8]), seg("마태복음", "마", 5, [3, 8])]);
+    expect(merged[0].verses.map((x) => x.verse)).toEqual([3, 7, 8]);
+  });
+  it("다른 책 · 다른 장은 블록을 나누고 빈 줄로 잇는다 (입력 순서)", () => {
+    const block = formatSegments(
+      [seg("로마서", "롬", 8, [28]), seg("요한복음", "요", 3, [16]), seg("요한복음", "요", 4, [1])],
+      opts,
+      "insert",
+    );
+    const heads = block.split("\n").filter((l) => l.startsWith("> [!quote]"));
+    expect(heads).toEqual([
+      "> [!quote] [[롬8_28|로마서 8:28]] (새번역)",
+      "> [!quote] [[요3_16|요한복음 3:16]] (새번역)",
+      "> [!quote] [[요4_1|요한복음 4:1]] (새번역)",
+    ]);
+    expect(block).toContain("\n\n> [!quote] [[요3_16");
+  });
+  it("사이에 다른 참조가 끼면 같은 장이어도 합치지 않는다", () => {
+    const merged = mergeSegments([
+      seg("요한복음", "요", 3, [16]),
+      seg("로마서", "롬", 8, [28]),
+      seg("요한복음", "요", 3, [17]),
+    ]);
+    expect(merged).toHaveLength(3);
+  });
+  it("고른 절이 없는 조각은 빠진다", () => {
+    expect(mergeSegments([seg("요한복음", "요", 3, []), seg("로마서", "롬", 8, [28])])).toHaveLength(1);
+    expect(formatSegments([seg("요한복음", "요", 3, [])], opts, "insert")).toBe("");
+  });
+  it("장 전체 조각의 머리줄", () => {
+    const whole = { ...seg("시편", "시", 23, [1, 2, 3]), wholeChapter: true };
+    expect(formatSegments([whole], opts, "plain").split("\n")[0]).toBe("시편 23편 (새번역)");
+  });
+  it("장을 넘는 범위에서 일부만 고르면 머리줄을 장마다 적는다", () => {
+    const cross: RefSegment = {
+      bookName: "요한복음",
+      chapter: 3,
+      wholeChapter: false,
+      verses: [v("요", 3, 36), v("요", 4, 1), v("요", 4, 2)],
+    };
+    expect(formatSegments([cross], opts, "plain").split("\n")[0]).toBe("요한복음 3:36-4:2 (새번역)");
+    const picked = { ...cross, partial: true, verses: [cross.verses[0], cross.verses[2]] };
+    expect(formatSegments([picked], opts, "plain").split("\n")[0]).toBe("요한복음 3:36, 4:2 (새번역)");
+    expect(formatSegments([picked], opts, "insert").split("\n")[0]).toBe(
+      "> [!quote] [[요3_36|요한복음 3:36, 4:2]] (새번역)",
+    );
   });
 });

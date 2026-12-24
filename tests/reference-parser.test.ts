@@ -4,6 +4,10 @@ import {
   parseBookOnly,
   parseLinkTarget,
   parseReference,
+  parseReferenceList,
+  normalizeRefInput,
+  formatReferenceList,
+  MAX_LIST_REFS,
 } from "../src/reference-parser";
 
 function ok(input: string) {
@@ -281,5 +285,215 @@ describe("parseBookOnly — 책 이름만 친 입력", () => {
     expect(parseBookOnly("요일")?.name).toBe("요한1서");
     expect(parseBookOnly("요한1서")?.abbrev).toBe("요일");
     expect(parseBookOnly("요한일서")?.abbrev).toBe("요일"); // 별칭
+  });
+});
+
+describe("parseReferenceList — 여러 참조 한 번에", () => {
+  const labels = (input: string) => {
+    const r = parseReferenceList(input);
+    if (!r.ok) throw new Error(r.reason);
+    return formatReferenceList(r.refs);
+  };
+
+  it("나눔 글자가 없으면 parseReference와 같다", () => {
+    expect(labels("요3:16")).toBe("요한복음 3:16");
+    const fail = parseReferenceList("사랑 은혜");
+    expect(fail.ok).toBe(false);
+    if (!fail.ok) expect(fail.kind).toBe("unrecognized");
+  });
+  it("쌍반점 · 쉼표로 여러 참조", () => {
+    expect(labels("요3:16; 롬8:28")).toBe("요한복음 3:16 · 로마서 8:28");
+    expect(labels("요3:16, 롬8:28-30,시23편")).toBe("요한복음 3:16 · 로마서 8:28-30 · 시편 23편");
+    expect(labels("요3:16；롬8:28，엡2:8")).toBe("요한복음 3:16 · 로마서 8:28 · 에베소서 2:8");
+  });
+  it("같은 장의 떨어진 절 — 숫자만 이으면 앞 참조의 장", () => {
+    expect(labels("마5:3,5,7-9")).toBe("마태복음 5:3 · 마태복음 5:5 · 마태복음 5:7-9");
+    expect(labels("마태복음 5장 3절, 5절")).toBe("마태복음 5:3 · 마태복음 5:5");
+  });
+  it("같은 책의 다른 장 — 「장:절」 꼴이면 책만 잇는다", () => {
+    expect(labels("마5:3, 6:1")).toBe("마태복음 5:3 · 마태복음 6:1");
+    expect(labels("요3:16; 4:1-3; 5장")).toBe("요한복음 3:16 · 요한복음 4:1-3 · 요한복음 5장");
+  });
+  it("앞이 장 전체였으면 숫자는 장", () => {
+    expect(labels("시23, 24")).toBe("시편 23편 · 시편 24편");
+    expect(labels("시23편, 24편")).toBe("시편 23편 · 시편 24편");
+  });
+  it("장 경계 범위 뒤의 숫자는 끝 장의 절", () => {
+    expect(labels("요3:36-4:2, 5")).toBe("요한복음 3:36-4:2 · 요한복음 4:5");
+  });
+  it("끝에 붙은 나눔 글자는 무시 — 치는 중에도 결과가 그대로", () => {
+    expect(labels("요3:16,")).toBe("요한복음 3:16");
+    expect(labels("요3:16; ")).toBe("요한복음 3:16");
+  });
+  it("치는 중인 마지막 조각은 pending으로 — 앞의 참조는 살린다", () => {
+    const r = parseReferenceList("요3:16, 롬");
+    expect(r.ok && r.refs.length).toBe(1);
+    expect(r.ok && r.pending).toBe("롬");
+    const r2 = parseReferenceList("요3:16, 롬8");
+    expect(r2.ok && r2.pending).toBeUndefined();
+    expect(r2.ok && formatReferenceList(r2.refs)).toBe("요한복음 3:16 · 로마서 8장");
+  });
+  it("가운데 조각이 참조가 아니면 오류 (참조로 보고 안내)", () => {
+    const r = parseReferenceList("요3:16, 사랑, 롬8:28");
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.kind).toBe("reference");
+      expect(r.reason).toContain("사랑");
+    }
+  });
+  it("첫 조각이 참조가 아니면 단어 검색으로 (unrecognized)", () => {
+    const r = parseReferenceList("믿음, 소망, 사랑");
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.kind).toBe("unrecognized");
+  });
+  it("같은 참조를 두 번 쳐도 한 번만", () => {
+    expect(labels("요3:16; 요3:16; 롬8:28")).toBe("요한복음 3:16 · 로마서 8:28");
+  });
+  it("책 이름 없이 숫자로 시작하는 첫 조각은 잇지 못한다", () => {
+    expect(parseReferenceList("3:16, 요3:17").ok).toBe(false);
+  });
+  it("상한을 넘으면 나눠 입력하라고 안내", () => {
+    const many = Array.from({ length: MAX_LIST_REFS + 1 }, (_, i) => `요1:${i + 1}`).join(";");
+    const r = parseReferenceList(many);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.reason).toContain(String(MAX_LIST_REFS));
+  });
+});
+
+describe("parseReference — 입력 보강 (2026-12-24)", () => {
+  const label = (input: string) => {
+    const r = parseReference(input);
+    if (!r.ok) throw new Error(`${input}: ${r.reason}`);
+    return formatReference(r.ref);
+  };
+  const failKind = (input: string) => {
+    const r = parseReference(input);
+    return r.ok ? "ok" : r.kind;
+  };
+
+  it("줄인 책 이름 · 「~서」", () => {
+    expect(label("요한 3:16")).toBe("요한복음 3:16");
+    expect(label("마태 5:3")).toBe("마태복음 5:3");
+    expect(label("로마 8:28")).toBe("로마서 8:28");
+    expect(label("이사야서 53:5")).toBe("이사야 53:5");
+    expect(label("미가서 6:8")).toBe("미가 6:8");
+    expect(label("창세 1:1")).toBe("창세기 1:1");
+    expect(label("사도 2:1")).toBe("사도행전 2:1");
+  });
+  it("띄어 쓴 책 이름", () => {
+    expect(label("요한 1서 1:9")).toBe("요한1서 1:9");
+    expect(label("요한 일서 1:9")).toBe("요한1서 1:9");
+    expect(label("고린도 전서 13:4")).toBe("고린도전서 13:4");
+    expect(label("요한 계시록 3:20")).toBe("요한계시록 3:20");
+  });
+  it("「요한13:4」는 요한복음 13장 (요한1서 3:4가 아니다)", () => {
+    expect(label("요한13:4")).toBe("요한복음 13:4");
+    expect(label("요한1서 3:4")).toBe("요한1서 3:4");
+  });
+  it("줄인 이름은 장·절이 이어질 때만 책 — 낱말로만 쓰면 단어 검색", () => {
+    expect(failKind("유다")).toBe("unrecognized");
+    expect(failKind("요한")).toBe("unrecognized");
+    expect(failKind("유다 지파")).toBe("unrecognized");
+    expect(failKind("사도 바울")).toBe("unrecognized");
+    expect(failKind("로마 군인")).toBe("unrecognized");
+    expect(failKind("사랑")).toBe("unrecognized");
+  });
+  it("영어 책 이름", () => {
+    expect(label("John 3:16")).toBe("요한복음 3:16");
+    expect(label("Romans 8:28")).toBe("로마서 8:28");
+    expect(label("1 John 4:8")).toBe("요한1서 4:8");
+    expect(label("1Cor 13:4-7")).toBe("고린도전서 13:4-7");
+    expect(label("Ps 23")).toBe("시편 23편");
+    expect(label("Gen 1:1")).toBe("창세기 1:1");
+    expect(label("Song of Songs 2:1")).toBe("아가 2:1");
+    expect(label("Rev 3:20")).toBe("요한계시록 3:20");
+  });
+  it("영어 낱말은 책으로 읽지 않는다", () => {
+    expect(failKind("john")).toBe("unrecognized");
+    expect(failKind("marketplace 3")).toBe("unrecognized");
+    expect(failKind("example 3")).toBe("unrecognized");
+    expect(failKind("God so loved")).toBe("unrecognized");
+  });
+  it("전각 숫자 · 기호", () => {
+    expect(label("요3：16")).toBe("요한복음 3:16");
+    expect(label("요３:１６")).toBe("요한복음 3:16");
+    expect(label("창1:1～3")).toBe("창세기 1:1-3");
+  });
+  it("감싼 괄호 · 위키링크 · 끝 문장부호", () => {
+    expect(label("(요3:16)")).toBe("요한복음 3:16");
+    expect(label("[[요3_16]]")).toBe("요한복음 3:16");
+    expect(label("[[요3_16|요한복음 3:16]]")).toBe("요한복음 3:16");
+    expect(label("요3:16.")).toBe("요한복음 3:16");
+    expect(label("요3:16-")).toBe("요한복음 3:16");
+    expect(label("요3:")).toBe("요한복음 3장");
+    expect(normalizeRefInput("  「시23편」 ")).toBe("시23편");
+  });
+  it("말로 쓴 범위 · 「제」 · 반절 표시", () => {
+    expect(label("요3장 16절부터 18절까지")).toBe("요한복음 3:16-18");
+    expect(label("요3장 16절에서 18절")).toBe("요한복음 3:16-18");
+    expect(label("시편 제23편")).toBe("시편 23편");
+    expect(label("요한복음 제3장 16절")).toBe("요한복음 3:16");
+    expect(label("요3:16상")).toBe("요한복음 3:16");
+    expect(label("요3:16a")).toBe("요한복음 3:16");
+    expect(label("요3:16 이하")).toBe("요한복음 3:16");
+  });
+  it("한 장뿐인 책 — 숫자 하나는 절", () => {
+    expect(label("유 3")).toBe("유다서 1:3");
+    expect(label("몬 6")).toBe("빌레몬서 1:6");
+    expect(label("요삼 2-4")).toBe("요한3서 1:2-4");
+    expect(label("요한삼서 2절")).toBe("요한3서 1:2");
+    expect(label("유 1")).toBe("유다서 1장");
+    expect(label("유 1:3")).toBe("유다서 1:3");
+    expect(label("옵 21")).toBe("오바댜 1:21");
+  });
+  it("장 없이 「3절」 — 장을 물어본다", () => {
+    const r = parseReference("요3절");
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.kind).toBe("reference");
+      expect(r.reason).toContain("장을 함께");
+    }
+  });
+  it("자모가 풀린(NFD) 입력", () => {
+    expect(label("요3:16".normalize("NFD"))).toBe("요한복음 3:16");
+  });
+  it("이전부터 되던 것은 그대로", () => {
+    expect(label("요일 1:9")).toBe("요한1서 1:9");
+    expect(label("시 119:105")).toBe("시편 119:105");
+    expect(label("창 1:1-2:3")).toBe("창세기 1:1-2:3");
+    expect(label("롬8")).toBe("로마서 8장");
+    expect(label("요3:16절")).toBe("요한복음 3:16");
+    expect(label("고전13장")).toBe("고린도전서 13장");
+  });
+});
+
+describe("parseReferenceList — 장 범위 · 가운뎃점 · 낱말 쉼표", () => {
+  const labels = (input: string) => {
+    const r = parseReferenceList(input);
+    if (!r.ok) throw new Error(`${input}: ${r.reason}`);
+    return formatReferenceList(r.refs);
+  };
+  it("장 범위는 장 전체 여럿으로", () => {
+    expect(labels("롬8-9")).toBe("로마서 8장 · 로마서 9장");
+    expect(labels("롬 8-9장")).toBe("로마서 8장 · 로마서 9장");
+    expect(labels("롬8장-9장")).toBe("로마서 8장 · 로마서 9장");
+    expect(labels("시 23편~25편")).toBe("시편 23편 · 시편 24편 · 시편 25편");
+    expect(labels("시23, 25-26")).toBe("시편 23편 · 시편 25편 · 시편 26편");
+  });
+  it("한 장뿐인 책의 범위는 절", () => {
+    expect(labels("유 3-5")).toBe("유다서 1:3-5");
+  });
+  it("가운뎃점으로 나눈 절", () => {
+    expect(labels("마28:19·20")).toBe("마태복음 28:19 · 마태복음 28:20");
+  });
+  it("숫자 없는 쉼표 낱말은 단어 검색으로 (책 약자로 시작해도)", () => {
+    for (const q of ["나, 너", "말, 행동", "믿음·소망·사랑", "요, 롬"]) {
+      const r = parseReferenceList(q);
+      expect(r.ok).toBe(false);
+      if (!r.ok) expect(r.kind).toBe("unrecognized");
+    }
+  });
+  it("전각 쉼표 · 쌍점 · 괄호", () => {
+    expect(labels("(요3：16， 롬8：28)")).toBe("요한복음 3:16 · 로마서 8:28");
   });
 });
