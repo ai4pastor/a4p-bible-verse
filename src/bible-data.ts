@@ -88,6 +88,15 @@ function extractRefLinks(value: unknown): string[] {
 /** 정본 성경 노트 패키지의 절 파일 수 — 동기화 미완료·부분 설치 판별용 소프트 기준 */
 const EXPECTED_VERSE_FILES = { 구약: 23_145, 신약: 7_959 } as const;
 
+/** 「요한복음 3:16」 · 「요한복음 3:16-18」 — 빠진 노트 안내용 */
+function formatMissing(ref: BibleReference): string {
+  const range =
+    ref.verseEnd !== undefined && ref.verseEnd !== ref.verseStart
+      ? `${ref.verseStart}-${ref.chapterEnd && ref.chapterEnd !== ref.chapter ? `${ref.chapterEnd}:` : ""}${ref.verseEnd}`
+      : `${ref.verseStart}`;
+  return `${ref.bookName} ${ref.chapter}:${range}`;
+}
+
 export class BibleData {
   private folderCache: Map<string, TFolder> | null = null;
   /** 책 약자 → 절 파일 인덱스 (책 폴더 내부 재귀 스캔, lazy) */
@@ -147,11 +156,19 @@ export class BibleData {
    * vault 파일 이벤트 — 성경 루트 하위의 절 파일이면 해당 책 캐시만 무효화.
    * iCloud·OneDrive가 파일을 뒤늦게 내려받는 동안에도 재시작 없이 자동 회복된다.
    */
-  handleVaultChange(path: string): void {
+  handleVaultChange(path: string, isFolder = false): void {
     const bases = [this.otPath(), this.ntPath()].filter(Boolean);
     if (bases.length === 0) return;
     const p = nfc(path);
-    if (!bases.some((b) => isUnderFolder(p, nfc(b)))) return;
+    if (!bases.some((b) => isUnderFolder(p, nfc(b)) || isUnderFolder(nfc(b), p))) return;
+    // 폴더가 생기거나 없어지거나 이름이 바뀌었다(책 폴더를 지우고 다시 넣는 재설치 등) — 잡아 둔 폴더가
+    // 옛것일 수 있으니 폴더·절 파일 캐시를 모두 다시 만든다. 드문 일이라 통째로 비워도 된다
+    if (isFolder) {
+      this.folderCache = null;
+      this.bookFileCache.clear();
+      this.rootErrors.clear();
+      return;
+    }
     const m = nfc(path.split("/").pop() ?? "").match(VERSE_FILE_RE);
     if (!m || !BOOK_BY_ABBREV.has(m[1])) return;
     this.bookFileCache.delete(m[1]);
@@ -248,11 +265,28 @@ export class BibleData {
   private ensureBookFiles(abbrev: string): VerseFileIndex<TFile> | null {
     const cached = this.bookFileCache.get(abbrev);
     if (cached) return cached;
-    const folder = this.folderCache?.get(abbrev);
+    let folder = this.folderCache?.get(abbrev);
     if (!folder) return null;
+    // 잡아 둔 폴더가 볼트의 지금 폴더가 아니면(지웠다 다시 넣음) 폴더 캐시를 다시 만든다
+    if (this.app.vault.getAbstractFileByPath(folder.path) !== folder) {
+      this.folderCache = null;
+      this.bookFileCache.clear();
+      if (this.ensureFolderCache()) return null;
+      folder = (this.folderCache as Map<string, TFolder> | null)?.get(abbrev);
+      if (!folder) return null;
+    }
     const idx = indexVerseFiles(abbrev, this.flattenFolder(folder, BOOK_SCAN_DEPTH));
     this.bookFileCache.set(abbrev, idx);
     return idx;
+  }
+
+  /**
+   * 그 절의 노트로 쓰는 파일 — 같은 절이 여러 곳에 있으면(이중 폴더·보관 폴더) 얕은 것 하나.
+   * 본문 인덱스가 「이 파일이 그 절의 노트가 맞는가」를 확인할 때 쓴다
+   */
+  verseFile(abbrev: string, linkTarget: string): TFile | undefined {
+    if (this.ensureFolderCache()) return undefined;
+    return this.ensureBookFiles(abbrev)?.byLink.get(linkTarget);
   }
 
   /** 해당 장에 실재하는 절 번호 목록 (정렬됨). 장이 없으면 빈 배열. */
@@ -489,9 +523,12 @@ export class BibleData {
       return {
         ok: false,
         reason:
-          max > 0
-            ? `${ref.bookName}은(는) ${max}${unit}까지 있습니다.`
-            : `${ref.bookName}의 구절 노트가 없습니다.`,
+          max === 0
+            ? `${ref.bookName}의 구절 노트가 없습니다.`
+            : ref.chapter > max
+              ? `${ref.bookName}은(는) ${max}${unit}까지 있습니다.`
+              : // 뒤 장은 있는데 이 장만 비었다 — 범위 밖이 아니라 노트가 빠진 것
+                `${ref.bookName} ${ref.chapter}${unit}의 구절 노트가 볼트에 없습니다 (동기화가 끝나지 않았거나 파일이 빠졌습니다).`,
       };
     }
 
@@ -544,6 +581,14 @@ export class BibleData {
       targets = available
         .filter((v) => v >= ref.verseStart! && v <= end)
         .map((v) => ({ chapter: ref.chapter, verse: v }));
+    }
+
+    if (targets.length === 0) {
+      // 범위 안인데 노트가 하나도 없다(그 절 파일만 빠짐) — 0절을 조용히 보여 주지 않는다
+      return {
+        ok: false,
+        reason: `${formatMissing(ref)} 구절 노트가 볼트에 없습니다 (동기화가 끝나지 않았거나 파일이 빠졌습니다).`,
+      };
     }
 
     const bookFiles = this.ensureBookFiles(ref.abbrev);

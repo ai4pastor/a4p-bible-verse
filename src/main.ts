@@ -160,25 +160,28 @@ export default class BibleVersePlugin extends Plugin {
     this.registerEvent(
       this.app.vault.on("modify", (f) => this.verseIndex.handleFileEvent(f, "modify")),
     );
+    // 순서: 절 파일 캐시(bibleData)를 먼저 비운 뒤 본문 인덱스 — 인덱스가 「이 파일이 그 절의 노트인가」를
+    // 새로 만든 절 파일 목록에 물어본다
     this.registerEvent(
       this.app.vault.on("create", (f) => {
+        this.bibleData.handleVaultChange(f.path, f instanceof TFolder);
         this.verseIndex.handleFileEvent(f, "create");
-        this.bibleData.handleVaultChange(f.path);
         this.touchCommentary(f.path);
       }),
     );
     this.registerEvent(
       this.app.vault.on("delete", (f) => {
+        this.bibleData.handleVaultChange(f.path, f instanceof TFolder);
         this.verseIndex.handleFileEvent(f, "delete");
-        this.bibleData.handleVaultChange(f.path);
         this.touchCommentary(f.path);
       }),
     );
     this.registerEvent(
       this.app.vault.on("rename", (f, oldPath) => {
+        const isFolder = f instanceof TFolder;
+        this.bibleData.handleVaultChange(f.path, isFolder);
+        this.bibleData.handleVaultChange(oldPath, isFolder);
         this.verseIndex.handleFileEvent(f, "rename", oldPath);
-        this.bibleData.handleVaultChange(f.path);
-        this.bibleData.handleVaultChange(oldPath);
         this.touchCommentary(f.path);
         this.touchCommentary(oldPath);
       }),

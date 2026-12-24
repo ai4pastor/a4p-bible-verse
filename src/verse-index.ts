@@ -27,6 +27,8 @@ import { VERSE_FILE_RE, nfc } from "./verse-files";
 const SCHEMA_VERSION = 3;
 /** 캐시를 이어 쓴 뒤 다시 저장하기까지 기다리는 시간 — 첫 검색 결과가 뜬 다음에 쓴다(30MB 쓰기) */
 const SAVE_DELAY_MS = 3000;
+/** 파일 이벤트를 모아 한 번에 반영하는 간격 */
+const EVENT_BATCH_MS = 250;
 /** 청크 크기 — 청크마다 이벤트 루프에 양보해 UI 프리즈를 막는다 */
 const CHUNK_SIZE = 200;
 
@@ -46,6 +48,7 @@ interface CacheFile extends CacheMeta {
 }
 
 export type IndexStatus = "idle" | "building" | "ready";
+type FileEventKind = "modify" | "create" | "delete" | "rename";
 
 const yieldToUI = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
@@ -59,6 +62,15 @@ export class VerseIndex {
   private _entries: IndexEntry[] = [];
   private _status: IndexStatus = "idle";
   private buildPromise: Promise<string | null> | null = null;
+  /** 설정이 바뀌어 인덱스를 비울 때마다 올린다 — 만드는 도중에 바뀌면 그 결과는 버리고 다시 만든다 */
+  private generation = 0;
+  /** 만드는 동안 들어온 파일 이벤트 — 다 만든 뒤에 차례로 반영한다(그새 고친 절을 놓치지 않게) */
+  private queued: Array<{ file: TAbstractFile; kind: FileEventKind; oldPath?: string }> = [];
+  /** 경로 → 항목 (파일 이벤트를 전체 훑지 않고 반영) — 인덱스를 바꿔 끼우면 다시 만든다 */
+  private byPath: Map<string, IndexEntry> | null = null;
+  /** 고치거나 새로 생긴 구절 노트 — 잠깐 모았다가 한 번에 읽는다(동기화로 수천 개가 몰려와도 책마다 한 번만 확인) */
+  private pending = new Map<string, TFile>();
+  private flushTimer: number | null = null;
 
   constructor(
     private app: App,
@@ -83,7 +95,11 @@ export class VerseIndex {
 
   /** 설정(성경 폴더 경로) 변경 시 호출 — 다음 검색 때 다시 빌드된다 */
   invalidate() {
+    this.generation++;
     this._entries = [];
+    this.byPath = null;
+    this.queued = [];
+    this.pending.clear();
     this._status = "idle";
   }
 
@@ -125,6 +141,7 @@ export class VerseIndex {
     onProgress?: (done: number, total: number) => void,
     confirmFullBuild?: (fileCount: number) => Promise<boolean>,
   ): Promise<string | null> {
+    const generation = this.generation;
     const enumerated = this.data.enumerateVerseFiles();
     if (!enumerated.ok) return enumerated.reason;
     const { files } = enumerated;
@@ -155,26 +172,43 @@ export class VerseIndex {
     }
 
     const entries: Array<IndexEntry | null> = plan ? plan.kept : files.map(() => null);
+    let unreadable = 0;
     for (let i = 0; i < toRead.length; i += CHUNK_SIZE) {
       const chunk = toRead.slice(i, i + CHUNK_SIZE);
       await Promise.all(
         chunk.map(async (at) => {
           const { file, book, chapter, verse } = files[at];
           const mtime = file.stat.mtime; // 읽기 전에 적는다 — 읽는 사이 바뀌면 다음에 다시 읽게
-          const content = await this.app.vault.cachedRead(file);
-          entries[at] = this.toEntry(book, chapter, verse, file.path, content, mtime);
+          try {
+            const content = await this.app.vault.cachedRead(file);
+            entries[at] = this.toEntry(book, chapter, verse, file.path, content, mtime);
+          } catch (e) {
+            // 노트 하나를 못 읽었다(동기화 중 사라짐 등) — 그 절만 빼고 계속한다. 전체를 실패시키지 않는다
+            unreadable++;
+            entries[at] = null;
+            if (unreadable <= 3) console.warn("[a4p-bible-verse] 구절 노트를 읽지 못해 건너뜀:", file.path, e);
+          }
         }),
       );
+      // 만드는 도중에 성경 폴더 설정이 바뀌었다 — 옛 폴더의 결과를 쓰지 않고 새 설정으로 다시 만든다
+      if (generation !== this.generation) return this.doBuild(onProgress, confirmFullBuild);
       // 바뀐 노트 몇 개를 읽는 동안에는 진행률을 띄우지 않는다 (금방 끝난다)
       if (heavy) onProgress?.(Math.min(i + CHUNK_SIZE, toRead.length), toRead.length);
       await yieldToUI();
     }
 
+    if (generation !== this.generation) return this.doBuild(onProgress, confirmFullBuild);
     this._entries = entries.filter((e): e is IndexEntry => e !== null);
+    this.byPath = null;
     this._status = "ready";
+    // 만드는 동안 들어온 파일 이벤트를 이제 반영한다
+    const queued = this.queued;
+    this.queued = [];
+    for (const ev of queued) this.handleFileEvent(ev.file, ev.kind, ev.oldPath);
     // 달라진 것이 있을 때만 다시 저장 — 비동기로, 첫 검색 응답을 캐시 쓰기(수십 MB)로 지연시키지 않는다
+    // (못 읽은 노트가 있으면 저장하지 않는다 — 다음에 켤 때 그 절을 다시 읽어 보게)
     const changed = !plan || toRead.length > 0 || plan.removed > 0 || plan.upgraded > 0;
-    if (changed) this.scheduleSave(meta);
+    if (changed && unreadable === 0) this.scheduleSave(meta);
     return null;
   }
 
@@ -251,55 +285,122 @@ export class VerseIndex {
 
   // ── 세션 내 증분 갱신 ──────────────────────────────────
 
-  /** vault 파일 이벤트 처리 — 인덱스가 준비된 뒤에만 의미 있음 */
-  handleFileEvent(
-    file: TAbstractFile,
-    kind: "modify" | "create" | "delete" | "rename",
-    oldPath?: string,
-  ): void {
+  /** vault 파일 이벤트 처리 — 만드는 중이면 모아 두었다가 다 만든 뒤에 반영한다 */
+  handleFileEvent(file: TAbstractFile, kind: FileEventKind, oldPath?: string): void {
+    if (this._status === "building") {
+      // 구절 노트의 이벤트만 모은다 (볼트의 다른 노트 저장까지 쌓지 않게)
+      if (this.parseVersePath(file.path) || (oldPath && this.parseVersePath(oldPath))) {
+        this.queued.push({ file, kind, oldPath });
+      }
+      return;
+    }
     if (this._status !== "ready") return;
-    if (kind === "rename" && oldPath) this.removeByPath(oldPath);
+    if (kind === "rename" && oldPath) {
+      this.pending.delete(oldPath);
+      this.removeByPath(oldPath);
+    }
     if (kind === "delete") {
+      this.pending.delete(file.path);
       this.removeByPath(file.path);
       return;
     }
-    if (file instanceof TFile) void this.addOrUpdate(file);
+    if (!(file instanceof TFile) || !this.parseVersePath(file.path)) return;
+    this.pending.set(file.path, file);
+    if (this.flushTimer === null) {
+      this.flushTimer = window.setTimeout(() => {
+        this.flushTimer = null;
+        const files = Array.from(this.pending.values());
+        this.pending.clear();
+        for (const f of files) void this.addOrUpdate(f);
+      }, EVENT_BATCH_MS);
+    }
   }
 
   /** 경로가 성경 폴더 하위의 구절 노트인지 판별 */
   private parseVersePath(
     path: string,
   ): { book: BookInfo; chapter: number; verse: number } | null {
-    const bases = this.basePaths();
-    if (bases.length === 0 || !bases.some((b) => isUnderFolder(nfc(path), nfc(b)))) return null;
     const name = nfc(path.split("/").pop() ?? "");
     const m = name.match(VERSE_FILE_RE);
-    if (!m) return null;
+    if (!m) return null; // 대부분의 이벤트(다른 노트 저장)는 여기서 끝난다
     const book = BOOK_BY_ABBREV.get(m[1]);
     if (!book) return null;
+    const bases = this.basePaths();
+    if (bases.length === 0 || !bases.some((b) => isUnderFolder(nfc(path), nfc(b)))) return null;
     return { book, chapter: parseInt(m[2], 10), verse: parseInt(m[3], 10) };
+  }
+
+  /** 경로 → 항목 지도 — 처음 쓸 때 한 번 만든다 */
+  private pathMap(): Map<string, IndexEntry> {
+    if (!this.byPath) this.byPath = new Map(this._entries.map((e) => [e.path, e]));
+    return this.byPath;
+  }
+
+  /** 정경 순으로 정렬된 _entries에서 sortKey가 key 이상인 첫 자리 (이분 탐색) */
+  private lowerBound(key: number): number {
+    let lo = 0;
+    let hi = this._entries.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (this._entries[mid].sortKey < key) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  /** 항목의 자리 — 같은 sortKey가 여럿일 수 있어(옛 중복) 그 구간에서 같은 객체를 찾는다 */
+  private indexOfEntry(entry: IndexEntry): number {
+    for (let i = this.lowerBound(entry.sortKey); i < this._entries.length; i++) {
+      if (this._entries[i] === entry) return i;
+      if (this._entries[i].sortKey !== entry.sortKey) break;
+    }
+    return this._entries.indexOf(entry);
   }
 
   private removeByPath(path: string): void {
     if (!this.parseVersePath(path)) return;
-    const idx = this._entries.findIndex((e) => e.path === path);
+    const map = this.pathMap();
+    const entry = map.get(path);
+    if (!entry) return;
+    map.delete(path);
+    const idx = this.indexOfEntry(entry);
     if (idx !== -1) this._entries.splice(idx, 1);
   }
 
   private async addOrUpdate(file: TFile): Promise<void> {
     const parsed = this.parseVersePath(file.path);
     if (!parsed) return;
+    const linkTarget = `${parsed.book.abbrev}${parsed.chapter}_${parsed.verse}`;
+    // 그 절의 노트로 쓰는 파일이 아니면 넣지 않는다 — 책 폴더 밖(보관 폴더)이나 더 깊은 곳의 중복 사본을
+    // 고쳤을 때 같은 절이 두 줄, 세 줄로 늘던 문제
+    if (this.data.verseFile(parsed.book.abbrev, linkTarget) !== file) return;
+    const generation = this.generation;
     const mtime = file.stat.mtime;
-    const content = await this.app.vault.cachedRead(file);
+    let content: string;
+    try {
+      content = await this.app.vault.cachedRead(file);
+    } catch {
+      return; // 읽는 사이 사라졌다 — 지우기 이벤트가 따로 온다
+    }
+    // 읽는 사이 인덱스를 비웠거나(설정 변경) 파일이 사라졌으면 넣지 않는다
+    if (generation !== this.generation || this._status !== "ready") return;
+    if (this.app.vault.getAbstractFileByPath(file.path) !== file) return;
+
     const entry = this.toEntry(parsed.book, parsed.chapter, parsed.verse, file.path, content, mtime);
-    const existing = this._entries.findIndex((e) => e.path === file.path);
-    if (existing !== -1) {
-      this._entries[existing] = entry;
+    const map = this.pathMap();
+    const existing = map.get(file.path);
+    if (existing) {
+      // 제자리에서 고친다 — 검색 결과가 들고 있는 항목도 함께 새 본문이 된다
+      Object.assign(existing, entry);
       return;
     }
-    // 정경 순 위치에 삽입 (드문 이벤트라 선형 탐색으로 충분)
-    const at = this._entries.findIndex((e) => e.sortKey > entry.sortKey);
-    if (at === -1) this._entries.push(entry);
-    else this._entries.splice(at, 0, entry);
+    // 같은 절의 다른 경로 항목(옮기기 전 자리 · 예전에 들어간 중복)은 걷어 낸다
+    const at = this.lowerBound(entry.sortKey);
+    while (this._entries[at]?.sortKey === entry.sortKey) {
+      map.delete(this._entries[at].path);
+      this._entries.splice(at, 1);
+    }
+    this._entries.splice(at, 0, entry);
+    map.set(file.path, entry);
   }
 }
