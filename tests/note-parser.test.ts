@@ -233,3 +233,22 @@ describe("listQuoteTitles — 본문 섹션의 콜아웃 제목", () => {
     ]);
   });
 });
+
+describe("stripAnnotations — 남던 표기 (2026-12-24)", () => {
+  it("여는 따옴표 바로 뒤의 각주 마커", () => {
+    expect(stripAnnotations('대답하였다. "b) 나는 스스로 있는 나다.')).toBe(
+      '대답하였다. "나는 스스로 있는 나다.',
+    );
+    expect(stripAnnotations("외쳤다. ‘a) 물러나거라!’")).toBe("외쳤다. ‘물러나거라!’");
+  });
+  it("평행 본문이 붙은 긴 소제목 · 시편 표제", () => {
+    expect(
+      stripAnnotations("<가짜 소제목을 아주 길게 적었다(대하 32:1-19; 사 36:1-22; 왕하 18:13-37)> 본문이다"),
+    ).toBe("본문이다");
+  });
+  it("낱말 속의 글자+괄호는 건드리지 않는다", () => {
+    expect(stripAnnotations("the plan a) is")).toBe("the plan is"); // 띄어 쓴 마커는 예전부터 뗀다
+    expect(stripAnnotations("f(a) + g(b)")).toBe("f(a) + g(b)");
+    expect(stripAnnotations("가나다) 라마")).toBe("가나다) 라마");
+  });
+});

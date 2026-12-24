@@ -23,6 +23,9 @@ import {
   summarize,
   verseFromName,
   type AtlasInputNote,
+  AtlasSermon,
+  atlasReport,
+  topChapters,
 } from "../src/atlas";
 
 const note = (
@@ -282,5 +285,62 @@ describe("본문 글자 속 성경 표기 (미리보기 인용 위치)", () => {
     for (const b of BOOKS) {
       expect(found(`(${b.name} 1:1) · ${b.abbrev} 2:3-4`, b.abbrev)).toEqual([`${b.name} 1:1`, `${b.abbrev} 2:3-4`]);
     }
+  });
+});
+
+describe("atlasReport · topChapters — 지도 정리 복사", () => {
+  const sermon = (dateKey: number, book: string, chapter: number): AtlasSermon => ({
+    dateKey,
+    dept: "",
+    title: `${book}${chapter}`,
+    main: [{ book, chapter }],
+    estimated: false,
+    citedBooks: [book],
+    citedChapters: [`${book}|${chapter}`],
+    paths: [`s/${dateKey}.md`],
+  });
+  const list = [
+    sermon(20250105, "요", 3),
+    sermon(20250112, "요", 3),
+    sermon(20250119, "요", 4),
+    sermon(20240301, "시", 23),
+    sermon(20230301, "창", 1),
+  ];
+  const agg = aggregate(list, "main");
+  const today = { y: 2026, m: 12, d: 24 };
+
+  it("많이 설교한 장 — 많은 순, 같으면 정경 순", () => {
+    expect(topChapters(agg, 3).map((t) => `${t.book.abbrev}${t.chapter}:${t.count}`)).toEqual([
+      "요3:2",
+      "창1:1",
+      "시23:1",
+    ]);
+  });
+  it("머리 · 요약 줄", () => {
+    const text = atlasReport(list, agg, { mode: "main", dept: "", period: "전체", today });
+    const lines = text.split("\n");
+    expect(lines[0]).toBe("# 설교 성경 지도 — 2026.12.24");
+    expect(lines[2]).toBe("기준: 주 본문 · 부서: 전체 · 기간: 전체");
+    expect(lines[3]).toBe("설교 5편 · 66권 중 3권 · 구약 40% / 신약 60%");
+  });
+  it("책별 표에는 설교한 책만 — 정경 순 · 마지막 설교 날짜", () => {
+    const text = atlasReport(list, agg, { mode: "main", dept: "청소년부", period: "최근 3년", today });
+    const rows = text.split("\n").filter((l) => l.startsWith("| ") && !l.startsWith("| 묶음") && !l.startsWith("| ---"));
+    expect(rows.map((r) => r.split("|")[2].trim())).toEqual(["창세기", "시편", "요한복음"]);
+    expect(rows[2]).toContain("| 3 | 2025.01.19 |");
+    expect(text).toContain("부서: 청소년부 · 기간: 최근 3년");
+  });
+  it("아직 설교하지 않은 책 · 많이 설교한 장", () => {
+    const text = atlasReport(list, agg, { mode: "main", dept: "", period: "전체", today });
+    expect(text).toContain("## 아직 설교하지 않은 책 (63권)");
+    expect(text).toMatch(/- .+ \(\d+\/\d+\): .*출애굽기/);
+    expect(text).toContain("- 요한복음 3장 — 2편");
+    expect(text).toContain("- 시편 23편 — 1편");
+  });
+  it("설교가 없어도 깨지지 않는다", () => {
+    const text = atlasReport([], aggregate([], "main"), { mode: "all", dept: "", period: "전체", today });
+    expect(text).toContain("설교 0편 · 66권 중 0권");
+    expect(text).toContain("(66권)");
+    expect(text).not.toContain("## 많이 설교한 장");
   });
 });

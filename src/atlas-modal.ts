@@ -11,13 +11,14 @@
  *   [열기] = 창을 닫고 새 탭(지금 보는 인용 앞 소제목으로). 미리보기 안 링크 = 그 노트를 이어서 미리보기(← 로 복귀).
  */
 import { applyFontScale, renderFontControl } from "./font-scale-ui";
-import { App, Component, MarkdownRenderer, Modal, TFile, TFolder, setTooltip } from "obsidian";
+import { App, Component, MarkdownRenderer, Modal, Notice, TFile, TFolder, setTooltip } from "obsidian";
 import { BOOK_BY_ABBREV } from "./books";
 import {
   CHAPTER_COUNT,
   GENRES,
   agoLabel,
   aggregate,
+  atlasReport,
   bookMentionPattern,
   booksInGenre,
   buildSermons,
@@ -77,6 +78,18 @@ interface AtlasPreview {
 function today(): SermonDate {
   const now = new Date();
   return { y: now.getFullYear(), m: now.getMonth() + 1, d: now.getDate() };
+}
+
+/** 설교 줄을 키보드로도 열 수 있게 — Tab으로 닿고 Enter · Space로 미리보기 */
+function keyboardRow(row: HTMLElement) {
+  row.tabIndex = 0;
+  row.setAttribute("role", "button");
+  row.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    e.preventDefault();
+    e.stopPropagation();
+    row.click();
+  });
 }
 
 export class SermonAtlasModal extends Modal {
@@ -251,6 +264,17 @@ export class SermonAtlasModal extends Modal {
     );
 
     // 글자 크기 「가− 100% 가+」 — 조작 줄 오른쪽 끝 (성경 구절 창과 같은 값)
+    // 지금 지도를 글로 복사 — 노트·문서에 붙여 넣어 설교 계획을 세울 때
+    const copyBtn = controls.createEl("button", { cls: "a4p-atlas-copy", text: "정리 복사" });
+    copyBtn.title = "지금 지도(부서·기준·기간)를 표와 목록으로 복사합니다 — 책별 설교 수 · 아직 설교하지 않은 책 · 많이 설교한 장";
+    copyBtn.addEventListener("click", () => {
+      const periodLabel = st.period === "all" ? "전체" : st.period === "3y" ? "최근 3년" : "최근 1년";
+      const text = atlasReport(list, agg, { mode: st.mode, dept: st.dept, period: periodLabel, today: now });
+      void navigator.clipboard.writeText(text).then(
+        () => new Notice("설교 성경 지도를 복사했습니다 — 노트에 붙여 넣으세요."),
+        () => new Notice("복사하지 못했습니다. 다시 눌러 주세요."),
+      );
+    });
     renderFontControl(controls, this.plugin, this.containerEl);
 
     const sum = summarize(list, agg);
@@ -414,6 +438,7 @@ export class SermonAtlasModal extends Modal {
     li.createSpan({ cls: "a4p-atlas-passage", text: label });
     setTooltip(li, s.paths.join("\n"));
     li.addEventListener("click", () => void this.previewSermon(s, li, book));
+    keyboardRow(li);
   }
 
   private renderCards(el: HTMLElement, list: AtlasSermon[], agg: AtlasAggregate, now: SermonDate) {
@@ -459,6 +484,7 @@ export class SermonAtlasModal extends Modal {
       li.createSpan({ cls: "a4p-atlas-title", text: name });
       setTooltip(li, s.paths.join("\n"));
       li.addEventListener("click", () => void this.previewSermon(s, li));
+      keyboardRow(li);
     }
     if (unknown.length > UNKNOWN_INITIAL) {
       const more = c3.createEl("button", {

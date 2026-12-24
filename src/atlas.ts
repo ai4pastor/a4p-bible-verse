@@ -427,3 +427,70 @@ export function summarize(sermons: AtlasSermon[], agg: AtlasAggregate) {
     ntShare: ot + nt ? 100 - Math.round((100 * ot) / (ot + nt)) : 0,
   };
 }
+
+/** 많이 설교한 장 — 많은 순(같으면 정경 순), 위에서 limit개 */
+export function topChapters(
+  agg: AtlasAggregate,
+  limit = 10,
+): Array<{ book: BookInfo; chapter: number; count: number }> {
+  const rows: Array<{ book: BookInfo; chapter: number; count: number }> = [];
+  for (const [key, count] of agg.chapters) {
+    const [abbrev, ch] = key.split("|");
+    const book = BOOK_BY_ABBREV.get(abbrev);
+    if (book) rows.push({ book, chapter: parseInt(ch, 10), count });
+  }
+  rows.sort(
+    (a, b) => b.count - a.count || canonIndex(a.book) - canonIndex(b.book) || a.chapter - b.chapter,
+  );
+  return rows.slice(0, limit);
+}
+
+/**
+ * 지금 지도(부서·기준·기간으로 거른 설교)를 글로 — 클립보드에 복사해 노트·문서에 붙여 넣는 마크다운.
+ * 책별 설교 수(설교한 책만) · 아직 설교하지 않은 책 · 많이 설교한 장.
+ */
+export function atlasReport(
+  sermons: AtlasSermon[],
+  agg: AtlasAggregate,
+  opts: { mode: AtlasMode; dept: string; period: string; today: SermonDate },
+): string {
+  const sum = summarize(sermons, agg);
+  const lines: string[] = [];
+  lines.push(`# 설교 성경 지도 — ${formatDateKey(dateKeyOf(opts.today))}`);
+  lines.push("");
+  lines.push(
+    `기준: ${opts.mode === "main" ? "주 본문" : "인용 포함"} · 부서: ${opts.dept || "전체"} · 기간: ${opts.period}`,
+  );
+  lines.push(
+    `설교 ${sum.sermons}편 · 66권 중 ${sum.coveredBooks}권 · 구약 ${sum.otShare}% / 신약 ${sum.ntShare}%` +
+      (sum.unknown > 0 ? ` · 본문 미상 ${sum.unknown}편` : ""),
+  );
+
+  lines.push("", "## 책별 설교 수", "", "| 묶음 | 책 | 설교 | 마지막 설교 |", "| --- | --- | ---: | --- |");
+  for (const genre of GENRES) {
+    for (const book of booksInGenre(genre)) {
+      const count = agg.books.get(book.abbrev) ?? 0;
+      if (!count) continue;
+      const last = agg.last.get(book.abbrev) ?? 0;
+      lines.push(`| ${genre.name} | ${book.name} | ${count} | ${last ? formatDateKey(last) : "—"} |`);
+    }
+  }
+
+  const empty = emptyBooksByGenre(agg).filter((g) => g.empty.length > 0);
+  const emptyTotal = empty.reduce((n, g) => n + g.empty.length, 0);
+  lines.push("", `## 아직 설교하지 않은 책 (${emptyTotal}권)`, "");
+  if (emptyTotal === 0) lines.push("없음 — 66권을 모두 다뤘습니다.");
+  for (const g of empty) {
+    lines.push(`- ${g.genre.name} (${g.empty.length}/${g.total}): ${g.empty.map((b) => b.name).join(", ")}`);
+  }
+
+  const top = topChapters(agg);
+  if (top.length > 0) {
+    lines.push("", "## 많이 설교한 장", "");
+    for (const t of top) {
+      const unit = t.book.abbrev === "시" ? "편" : "장";
+      lines.push(`- ${t.book.name} ${t.chapter}${unit} — ${t.count}편`);
+    }
+  }
+  return lines.join("\n") + "\n";
+}
