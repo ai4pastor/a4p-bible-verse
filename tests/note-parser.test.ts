@@ -236,10 +236,9 @@ describe("listQuoteTitles — 본문 섹션의 콜아웃 제목", () => {
 
 describe("stripAnnotations — 남던 표기 (2026-12-24)", () => {
   it("여는 따옴표 바로 뒤의 각주 마커", () => {
-    expect(stripAnnotations('대답하였다. "b) 나는 스스로 있는 나다.')).toBe(
-      '대답하였다. "나는 스스로 있는 나다.',
-    );
-    expect(stripAnnotations("외쳤다. ‘a) 물러나거라!’")).toBe("외쳤다. ‘물러나거라!’");
+    // 지어낸 문장 (실제 역본 본문 아님)
+    expect(stripAnnotations('그가 말하였다. "b) 가짜 본문이다.')).toBe('그가 말하였다. "가짜 본문이다.');
+    expect(stripAnnotations("외쳤다. ‘a) 지어낸 말!’")).toBe("외쳤다. ‘지어낸 말!’");
   });
   it("평행 본문이 붙은 긴 소제목 · 시편 표제", () => {
     expect(
