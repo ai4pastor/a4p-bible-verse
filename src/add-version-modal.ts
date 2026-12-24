@@ -89,6 +89,9 @@ export class AddVersionModal extends Modal {
 
     this.scope.register([], "Enter", (e) => {
       if (e.isComposing) return; // 한글 조합을 확정하는 Enter는 제출이 아니다
+      // 포커스가 단추(취소·다시 확인·칩)에 있으면 그 단추를 누른 것으로 한다
+      const active = this.contentEl.ownerDocument.activeElement;
+      if (active instanceof HTMLButtonElement && this.contentEl.contains(active)) return;
       e.preventDefault();
       this.submit();
     });

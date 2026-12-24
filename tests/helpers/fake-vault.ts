@@ -33,7 +33,7 @@ export function fakeVault() {
   };
   const write = (f: TFile, text: string) => {
     body.set(f.path, note(text));
-    f.stat = { mtime: f.stat.mtime + 1 };
+    f.stat = { ...f.stat, mtime: f.stat.mtime + 1 };
   };
   const remove = (path: string) => {
     const target = all.get(path);

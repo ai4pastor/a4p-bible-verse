@@ -232,8 +232,12 @@
   color: var(--text-accent);
 }
 
+/* 창이 화면(또는 정한 높이)에 닿으면 절 목록이 먼저 줄되 다섯 줄(--bv-rows: 줄 수, 최대 5)은 지키고,
+   그다음에 아래 칸(관련구절 · 주석 · 인용한 설교)이 줄며 안에서 스크롤한다 */
 .bible-verse-list {
   max-height: 55vh;
+  flex: 0 3 auto;
+  min-height: calc(var(--bv-rows, 0) * 25px * var(--bv-font-scale, 1));
   overflow-y: auto;
   border-top: 1px solid var(--background-modifier-border);
   outline: none;
@@ -499,8 +503,13 @@
   box-shadow: 0 0 0 2px var(--interactive-accent);
 }
 
+/* 창이 화면 높이에 닿으면 이 칸도 줄며 안에서 스크롤한다 — 예전에는 절 목록만 줄어,
+   인용한 설교가 많은 구절은 작은 화면에서 절이 두세 줄만 보였다 (.bible-verse-list 참고) */
 .bible-verse-context {
   border-top: 1px solid var(--background-modifier-border);
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .bible-verse-context:empty {
@@ -1502,4 +1511,12 @@
 .a4p-atlas-swatch::before,
 .a4p-atlas-ch::before {
   z-index: -1;
+}
+
+/* 여러 참조(「요3:16; 롬8:28」) — 참조가 바뀌는 자리에 가는 줄 */
+.bible-verse-row.is-segment-start {
+  margin-top: var(--size-4-1);
+  border-top: 1px solid var(--background-modifier-border);
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
 }

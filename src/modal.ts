@@ -29,6 +29,7 @@ import {
 import {
   AtlasMode,
   AtlasSermon,
+  CHAPTER_COUNT,
   bookMentionPattern,
   buildSermons,
   compareAtlasSermons,
@@ -242,6 +243,16 @@ export class VerseInsertModal extends Modal {
   private highlight = -1; // -1 = 입력창 존, 0+ = 목록 행 인덱스
   private debounceTimer: number | null = null;
   private requestId = 0;
+  /** 지금 돌고 있는 검색 — Enter·복사가 이것이 끝나기를 잠깐 기다린다(방금 친 것이 아니라 이전 결과가 들어가지 않게) */
+  private searching: Promise<void> | null = null;
+  private closed = false;
+  /**
+   * 「장 전체」로 넓혀 볼 때 다음 검색 결과에 입힐 것 — 원래 찾은 절만 고른 채로 두고 그 절이 보이게 한다
+   * (query: 이 검색어의 결과에만 쓴다)
+   */
+  private afterLoad: { query: string; selected: Set<string>; scrollTo: string } | null = null;
+  /** 책 설교 목록의 부서 좁히기 — 창이 열려 있는 동안 유지 (그 책에 없는 부서면 무시) */
+  private bookDept: string | null = null;
 
   constructor(app: App, plugin: BibleVersePlugin, editor: Editor | null) {
     super(app);
@@ -269,7 +280,7 @@ export class VerseInsertModal extends Modal {
     this.backBtnEl.addEventListener("click", () => this.goBack());
     this.inputEl = inputWrap.createEl("input", {
       type: "text",
-      placeholder: "예: 요3:16 / 시23편 / 키워드(사랑 은혜)",
+      placeholder: "예: 요3:16 / 요3:16; 롬8:28 / 시23편 / 낱말(사랑 은혜) / 책 이름(마태복음)",
       cls: "bible-verse-input",
     });
     this.inputEl.addEventListener("input", () => this.scheduleSearch());
@@ -317,6 +328,7 @@ export class VerseInsertModal extends Modal {
     this.footerBackBtnEl.tabIndex = -1;
     this.footerBackBtnEl.addEventListener("click", () => this.goBack());
     const copyBtn = btnGroup.createEl("button", { text: "복사" });
+    copyBtn.title = "고른 절을 글자만 복사 (Cmd+Shift+C) — 주보·PPT에 붙여 넣기";
     copyBtn.addEventListener("click", () => void this.copySelected());
     this.insertBtnEl = btnGroup.createEl("button", {
       cls: "mod-cta bible-verse-insert-btn",
@@ -326,7 +338,10 @@ export class VerseInsertModal extends Modal {
     this.updateBackButton();
 
     // 키 바인딩 (Scope)
+    // 한글을 조합하는 중의 키는 건너뛴다 — 맥에서는 조합을 끝내는 키가 한 번 더 오므로 두 번 처리된다
+    // (↓가 두 줄 내려가거나, Enter로 넣고 닫힌 뒤 편집기에 줄바꿈이 하나 더 들어가던 문제)
     this.scope.register([], "Enter", (e) => {
+      if (e.isComposing) return;
       e.preventDefault();
       // 빈 화면의 「최근」 칩에 포커스가 있으면 그 검색을 다시 연다
       const active = this.contentEl.ownerDocument.activeElement;
@@ -334,31 +349,50 @@ export class VerseInsertModal extends Modal {
         active.click();
         return;
       }
-      this.insertSelected(true);
+      void this.whenSettled(() => {
+        if (this.bookView) this.enterBookView();
+        else this.insertSelected(true);
+      });
     });
     this.scope.register(["Mod"], "Enter", (e) => {
+      if (e.isComposing) return;
       e.preventDefault();
-      this.insertHighlighted();
+      void this.whenSettled(() => this.insertHighlighted());
     });
     this.scope.register([], "Tab", (e) => {
       e.preventDefault();
+      if (e.isComposing) return;
       this.cycleVersion(1);
     });
     this.scope.register(["Shift"], "Tab", (e) => {
       e.preventDefault();
+      if (e.isComposing) return;
       this.cycleVersion(-1);
     });
     this.scope.register(["Mod", "Shift"], "C", (e) => {
       e.preventDefault();
-      void this.copySelected();
+      void this.whenSettled(() => void this.copySelected());
     });
     this.scope.register([], "ArrowDown", (e) => {
+      if (e.isComposing) return;
       e.preventDefault();
       this.moveHighlight(1);
     });
     this.scope.register([], "ArrowUp", (e) => {
+      if (e.isComposing) return;
       e.preventDefault();
       this.moveHighlight(-1);
+    });
+    // 앞 장 · 다음 장으로 (참조 하나를 보고 있을 때)
+    this.scope.register(["Mod"], "ArrowDown", (e) => {
+      if (e.isComposing || !this.chapterNav()) return;
+      e.preventDefault();
+      this.stepChapter(1);
+    });
+    this.scope.register(["Mod"], "ArrowUp", (e) => {
+      if (e.isComposing || !this.chapterNav()) return;
+      e.preventDefault();
+      this.stepChapter(-1);
     });
     // 인용한 설교·연구 자료의 이전·다음 노트를 미리보기로 (미리보기가 닫혀 있으면 첫 노트부터)
     this.scope.register(["Alt"], "ArrowDown", (e) => {
@@ -393,6 +427,8 @@ export class VerseInsertModal extends Modal {
   }
 
   onClose() {
+    this.closed = true;
+    this.renderToken++; // 나눠 그리던 목록의 남은 예약을 버린다
     if (this.debounceTimer !== null) window.clearTimeout(this.debounceTimer);
     this.endDragSelect(false);
     // 닫기 직전에 보던 것을 적어 둔다 — 실수로 닫거나 [열기]로 닫혀도 빈 화면에서 이어 갈 수 있게
@@ -505,7 +541,7 @@ export class VerseInsertModal extends Modal {
     evt.preventDefault();
     if (this.previewOpen) {
       if (this.navStack.length > 0) this.goBack();
-      else this.closePreview();
+      else this.dismissPreview();
     } else if (this.highlight >= 0) {
       this.focusInput();
     } else {
@@ -553,10 +589,31 @@ export class VerseInsertModal extends Modal {
       return;
     }
     this.closePreview();
+    // 지금 목록이 그 검색의 결과 그대로면 다시 찾지 않는다 — 다시 찾으면 고른 절이 처음 상태로 돌아가
+    // (참조는 전부 선택 · 단어 검색은 전부 해제) 미리보기만 보고 왔는데 엉뚱한 절이 삽입된다
+    if (this.resultQuery && state.query.trim() === this.resultQuery) {
+      this.inputEl.value = state.query;
+      (this.highlight >= 0 ? this.listEl : this.inputEl).focus();
+      return;
+    }
     this.inputEl.value = state.query;
     if (state.filter) this.restoreFilter = { query: state.query.trim(), filter: state.filter };
     void this.runSearch();
     this.inputEl.focus();
+  }
+
+  /**
+   * 미리보기를 ✕로 닫는다 — 이 미리보기(와 그 안에서 따라간 링크)가 쌓은 뒤로가기 기록도 걷는다.
+   * 기록을 남기면 닫은 뒤의 「뒤로」가 아무 데도 가지 않고 같은 검색을 다시 돌린다.
+   */
+  private dismissPreview() {
+    while (this.navStack[this.navStack.length - 1]?.kind === "preview") this.navStack.pop();
+    const top = this.navStack[this.navStack.length - 1];
+    if (top?.kind === "search" && this.resultQuery && top.query.trim() === this.resultQuery) {
+      this.navStack.pop();
+    }
+    this.updateBackButton();
+    this.closePreview();
   }
 
   /** 뒤로 갈 화면이 있을 때만 뒤로가기 버튼들(검색창 옆·푸터) 활성화 */
@@ -573,7 +630,41 @@ export class VerseInsertModal extends Modal {
     this.debounceTimer = window.setTimeout(() => void this.runSearch(), DEBOUNCE_MS);
   }
 
-  private async runSearch() {
+  /** 지금 입력으로 검색한다 — 기다리던 예약은 지우고, 돌고 있는 검색을 적어 둔다(whenSettled가 기다린다) */
+  private runSearch(): Promise<void> {
+    if (this.debounceTimer !== null) {
+      window.clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+    const run = this.doSearch();
+    this.searching = run;
+    void run.finally(() => {
+      if (this.searching === run) this.searching = null;
+    });
+    return run;
+  }
+
+  /**
+   * 방금 친 검색이 끝난 뒤에 실행한다 — 「요3:17」을 치고 곧바로 Enter를 눌러도 이전 결과(3:16)가 아니라
+   * 3:17이 들어가게. 오래 걸리는 검색(본문 인덱스를 처음 만드는 중)은 기다리지 않고 알린다.
+   */
+  private async whenSettled(action: () => void) {
+    const pending = this.debounceTimer !== null ? this.runSearch() : this.searching;
+    if (pending) {
+      const done = await Promise.race([
+        pending.then(() => true),
+        new Promise<boolean>((resolve) => window.setTimeout(() => resolve(false), 1500)),
+      ]);
+      if (this.closed) return;
+      if (!done) {
+        new Notice("아직 찾는 중입니다 — 결과가 나온 뒤에 다시 눌러 주세요.");
+        return;
+      }
+    }
+    action();
+  }
+
+  private async doSearch() {
     const query = this.inputEl.value.trim();
     const id = ++this.requestId;
     // 역본 전환·뒤로가기가 남긴 필터는 이번 검색 한 번에만 쓴다
@@ -653,6 +744,14 @@ export class VerseInsertModal extends Modal {
     this.resultQuery = query;
     this.selected = new Set(verses.map((v) => v.linkTarget));
     this.highlight = -1;
+    // 「장 전체」로 넓혀 본 것 — 원래 찾은 절만 고른 채로, 그 절부터 보이게
+    const after = this.afterLoad?.query === query ? this.afterLoad : null;
+    this.afterLoad = null;
+    if (after) {
+      const kept = verses.filter((v) => after.selected.has(v.linkTarget));
+      if (kept.length > 0) this.selected = new Set(kept.map((v) => v.linkTarget));
+      this.highlight = verses.findIndex((v) => v.linkTarget === after.scrollTo);
+    }
     const versePaths = verses.map((v) => v.path ?? "");
     this.citing = this.data.citingNotes(versePaths);
     this.research = this.data.researchNotes(versePaths);
@@ -660,6 +759,80 @@ export class VerseInsertModal extends Modal {
     this.renderReferenceStatus();
     this.renderList();
     this.renderContext();
+    if (after && this.highlight >= 0) {
+      this.listRow(this.highlight)?.scrollIntoView({ block: "center" });
+    }
+  }
+
+  // ── 장 넘기기: 앞 장 · 장 전체 · 다음 장 ─────────────────
+
+  /**
+   * 지금 참조에서 갈 수 있는 장 — 참조 하나(한 장 안)를 보고 있을 때만. 앞·다음 장은 그 책의 장 수 안에서,
+   * whole은 절·범위를 보고 있을 때 「이 장 전체」로 넓혀 볼 수 있다는 뜻
+   */
+  private chapterNav(): { abbrev: string; chapter: number; prev: number; next: number; whole: boolean } | null {
+    if (this.keywordHits || this.bookView || !this.loaded || this.segments.length !== 1) return null;
+    const ref = this.segments[0].ref;
+    if (ref.chapterEnd !== undefined && ref.chapterEnd !== ref.chapter) return null;
+    const max = CHAPTER_COUNT[ref.abbrev] ?? 0;
+    return {
+      abbrev: ref.abbrev,
+      chapter: ref.chapter,
+      prev: ref.chapter > 1 ? ref.chapter - 1 : 0,
+      next: ref.chapter < max ? ref.chapter + 1 : 0,
+      whole: ref.verseStart !== undefined,
+    };
+  }
+
+  /** 다른 검색어로 옮긴다 — 지금 화면은 뒤로가기 기록에 남긴다 */
+  private jumpTo(query: string) {
+    if (!this.previewOpen) this.pushNav(); // 미리보기 중이면 runSearch가 남긴다
+    this.inputEl.value = query;
+    void this.runSearch();
+    this.inputEl.focus();
+  }
+
+  private stepChapter(dir: 1 | -1) {
+    const nav = this.chapterNav();
+    const target = nav ? (dir > 0 ? nav.next : nav.prev) : 0;
+    if (nav && target) this.jumpTo(`${nav.abbrev}${target}`);
+  }
+
+  /** 절·범위를 보다가 그 장 전체로 — 원래 찾은 절만 고른 채, 그 절이 가운데 보이게 (앞뒤 문맥 읽기) */
+  private showWholeChapter() {
+    const nav = this.chapterNav();
+    if (!nav?.whole || !this.loaded) return;
+    const query = `${nav.abbrev}${nav.chapter}`;
+    this.afterLoad = {
+      query,
+      selected: new Set(this.selected),
+      scrollTo: this.loaded.verses[Math.max(this.highlight, 0)]?.linkTarget ?? "",
+    };
+    this.jumpTo(query);
+  }
+
+  /** 필터 막대 자리에 「장」 줄 — ‹ 앞 장 · 이 장 전체 · 다음 장 › */
+  private renderChapterNav() {
+    const nav = this.chapterNav();
+    if (!nav || (!nav.prev && !nav.next && !nav.whole)) return;
+    const unit = nav.abbrev === "시" ? "편" : "장";
+    const mod = Platform.isMacOS ? "⌘" : "Ctrl+";
+    const chips = this.filterRow(unit);
+    const chip = (label: string, title: string, onClick: () => void) => {
+      const btn = chips.createEl("button", { cls: "bible-verse-chip bible-verse-chapter-chip", text: label });
+      btn.title = title;
+      btn.tabIndex = -1;
+      btn.addEventListener("click", onClick);
+    };
+    if (nav.prev) chip(`‹ ${nav.prev}${unit}`, `앞 ${unit} (${mod}↑)`, () => this.stepChapter(-1));
+    if (nav.whole) {
+      chip(
+        `${nav.chapter}${unit} 전체`,
+        `앞뒤 문맥 보기 — 지금 찾은 절은 고른 채로 ${nav.chapter}${unit} 전체를 펼칩니다`,
+        () => this.showWholeChapter(),
+      );
+    }
+    if (nav.next) chip(`${nav.next}${unit} ›`, `다음 ${unit} (${mod}↓)`, () => this.stepChapter(1));
   }
 
   /** 참조 검색 실패 — 결과를 비우고 까닭을 상태줄에 */
@@ -884,11 +1057,16 @@ export class VerseInsertModal extends Modal {
     }
 
     const mode = this.bookModeShown(view);
-    const list = mode === "main" ? view.main : view.all;
+    const inMode = mode === "main" ? view.main : view.all;
+    // 부서로 좁히기 — 그 기준에 부서가 둘 이상일 때만 (고른 부서가 이 책에 없으면 전체)
+    const deptCounts = new Map<string, number>();
+    for (const s of inMode) if (s.dept) deptCounts.set(s.dept, (deptCounts.get(s.dept) ?? 0) + 1);
+    const dept = this.bookDept && deptCounts.has(this.bookDept) ? this.bookDept : null;
+    const list = dept ? inMode.filter((s) => s.dept === dept) : inMode;
     this.setStatus(
       view.all.length === 0
         ? `${book.name} — 이 책으로 한 설교가 없습니다 · 장·절을 이어서 입력하면 구절을 찾습니다 (예: ${example})`
-        : `${book.name} 설교 ${list.length}편 (${mode === "main" ? "주 본문" : "인용 포함"}) · 장·절을 이어서 입력하면 구절을 찾습니다`,
+        : `${book.name} 설교 ${list.length}편 (${mode === "main" ? "주 본문" : "인용 포함"}${dept ? ` · ${dept}` : ""}) · ↓ Enter로 넘겨 보기 · 장·절을 이어서 입력하면 구절을 찾습니다`,
       view.all.length === 0 ? "muted" : "ok",
     );
     if (view.all.length === 0) return;
@@ -905,7 +1083,7 @@ export class VerseInsertModal extends Modal {
       if (count === 0 && mode !== value) btn.disabled = true;
       btn.addEventListener("click", () => {
         this.bookMode = value;
-        if (this.previewOpen) this.closePreview();
+        if (this.previewOpen) this.dismissPreview();
         this.renderBookView();
         this.inputEl.focus();
       });
@@ -913,12 +1091,31 @@ export class VerseInsertModal extends Modal {
     modeChip("주 본문", "main", view.main.length, `설교 본문이 ${book.name}인 설교`);
     modeChip("인용 포함", "all", view.all.length, `설교 안에서 ${book.name} 구절을 인용만 한 설교까지`);
     if (list.length >= 2 && !Platform.isMobile) {
-      chips.createSpan({ cls: "bible-verse-citing-hint", text: `${STEP_KEYS} 넘겨 보기` }).title =
-        "미리보기를 연 채 이전·다음 설교로 넘깁니다 · ⌘/Ctrl+클릭은 새 탭으로 열기";
+      chips.createSpan({ cls: "bible-verse-citing-hint", text: `↓ ↑ 넘겨 보기 · Enter 열기` }).title =
+        "↓ ↑ 로 이전·다음 설교를 미리보기로 넘깁니다 · Enter는 보고 있는 설교를 새 탭으로 · ⌘/Ctrl+클릭도 새 탭";
+    }
+    if (deptCounts.size >= 2) {
+      const deptRow = this.filterRow("부서");
+      const deptChip = (label: string, value: string | null, count: number) => {
+        const btn = deptRow.createEl("button", { cls: "bible-verse-chip bible-verse-filter-chip" });
+        btn.toggleClass("is-active", dept === value);
+        btn.createSpan({ text: label });
+        btn.createSpan({ cls: "bible-verse-filter-count", text: count.toLocaleString() });
+        btn.tabIndex = -1;
+        btn.addEventListener("click", () => {
+          this.bookDept = dept === value ? null : value;
+          if (this.previewOpen) this.dismissPreview();
+          this.renderBookView();
+          this.inputEl.focus();
+        });
+      };
+      deptChip("전체", null, inMode.length);
+      for (const [name, n] of Array.from(deptCounts).sort((a, b) => b[1] - a[1])) deptChip(name, name, n);
     }
 
     // 설교 줄 — 인용한 설교와 같은 모양(날짜 · 부서 · 제목 · 본문), 찾은 것은 전부 보여 준다(목록이 스크롤)
     const hasGroups = list.some((s) => s.dept);
+    this.setListFloor(list.length);
     const section = this.listEl.createDiv({ cls: "bible-verse-citing bible-verse-book-sermons" });
     const rows = section.createDiv({
       cls: `bible-verse-citing-list${hasGroups ? "" : " is-flat"}`,
@@ -940,6 +1137,15 @@ export class VerseInsertModal extends Modal {
       if (s.paths.length > 1) row.title = s.paths.join("\n");
     }
     this.syncCitingActive();
+  }
+
+  /** 책 설교 목록에서 Enter — 미리보기가 열려 있으면 그 설교를 새 탭으로, 아니면 첫 설교를 미리보기로 */
+  private enterBookView() {
+    if (this.previewOpen) {
+      this.previewEl.querySelector<HTMLButtonElement>(".bible-verse-preview-actions .mod-cta")?.click();
+      return;
+    }
+    this.stepNote(1);
   }
 
   /** 같은 설교로 묶인 노트가 여럿이면 본문에 그 책 링크가 있는 판을 먼저 */
@@ -1080,10 +1286,20 @@ export class VerseInsertModal extends Modal {
 
   /** 결과 영역(필터 막대·목록·컨텍스트)을 비운다 — 오류·빈 입력·인덱스 준비 중 */
   private clearResults() {
+    this.renderToken++; // 나눠 그리던 목록의 남은 예약을 버린다(지운 화면 아래에 이전 줄이 붙지 않게)
+    this.setListFloor(0);
     this.resultQuery = "";
     this.filterEl.empty();
     this.listEl.empty();
     this.contextEl.empty();
+  }
+
+  /**
+   * 목록이 지킬 줄 수(최대 5) — 창이 화면에 닿아 줄어들 때 절 목록이 이만큼은 보이게 한다(styles.css).
+   * 줄이 적은 목록은 그 줄 수만큼만 차지한다.
+   */
+  private setListFloor(rows: number) {
+    this.listEl.style.setProperty("--bv-rows", String(Math.max(0, Math.min(rows, 5))));
   }
 
   private setStatus(text: string, kind: "ok" | "warn" | "error" | "muted") {
@@ -1118,6 +1334,8 @@ export class VerseInsertModal extends Modal {
       btn.addEventListener("click", (e) => {
         if (e.metaKey || e.ctrlKey) this.toggleSecondary(v);
         else this.setVersion(v);
+        // 누른 단추는 다시 그려지며 사라진다 — 이어 치는 글자·Space·↓가 먹도록 포커스를 돌려 둔다
+        (this.highlight >= 0 ? this.listEl : this.inputEl).focus();
       });
     }
   }
@@ -1139,7 +1357,9 @@ export class VerseInsertModal extends Modal {
     }
     // 불러온 절이 없으면 손대지 않는다 — 빈 화면의 「최근」 칩·오류 안내를 지우지 않게
     if (!this.loaded) return;
+    this.renderToken++; // 단어 검색 목록을 나눠 그리던 예약이 남아 있으면 버린다
     this.listEl.empty();
+    this.setListFloor(this.loaded.verses.length);
     this.renderVersionBar(); // 불러온 절 기준 is-empty 갱신
     const multiChapter = this.loaded.verses.some(
       (v) => v.chapter !== this.loaded!.verses[0].chapter,
@@ -1200,6 +1420,7 @@ export class VerseInsertModal extends Modal {
     const hits = this.keywordView;
     const token = ++this.renderToken;
     this.updateInsertButton();
+    this.setListFloor(Math.max(hits.length, 2));
 
     if (hits.length === 0 && this.keywordHits && this.keywordHits.length > 0) {
       this.renderFilterEmpty();
@@ -1288,7 +1509,11 @@ export class VerseInsertModal extends Modal {
     if (this.bookView) return; // 책 설교 목록의 「기준」 줄이 이 자리를 쓴다
     this.filterEl.empty();
     const hits = this.keywordHits;
-    if (!hits || (hits.length < 2 && !isFiltered(this.filter) && !this.selectedOnly)) return;
+    if (!hits) {
+      this.renderChapterNav(); // 참조 하나를 보고 있으면 「장」 줄
+      return;
+    }
+    if (hits.length < 2 && !isFiltered(this.filter) && !this.selectedOnly) return;
     const f = this.filter;
     const facets = facetCounts(hits, f);
     // 모아 보기 중에는 필터가 잠시 빠져 있다는 표시로 흐리게 (누르면 모아 보기를 끝내고 그 필터로)
@@ -1625,7 +1850,9 @@ export class VerseInsertModal extends Modal {
       this.close();
     });
     const closeBtn = actions.createEl("button", { text: "✕" });
-    closeBtn.addEventListener("click", () => this.closePreview());
+    closeBtn.title = "미리보기 닫기 (Esc)";
+    closeBtn.setAttribute("aria-label", "미리보기 닫기");
+    closeBtn.addEventListener("click", () => this.dismissPreview());
 
     // 앞 미리보기의 렌더 자식은 떼어 낸다 — 링크를 따라가며 여러 노트를 봐도 쌓이지 않게
     if (this.previewChild) this.previewComponent.removeChild(this.previewChild);
@@ -1675,8 +1902,9 @@ export class VerseInsertModal extends Modal {
       const linkpath = href.split("#")[0];
       const target = this.app.metadataCache.getFirstLinkpathDest(linkpath, file.path);
       if (!target) return;
-      // ⌘/Ctrl+클릭 = 미리보기를 거치지 않고 새 탭으로 (소제목 링크면 그 자리로)
-      if ((e as MouseEvent).metaKey || (e as MouseEvent).ctrlKey) {
+      // ⌘/Ctrl+클릭 = 미리보기를 거치지 않고 새 탭으로 (소제목 링크면 그 자리로).
+      // 노트가 아닌 파일(PDF·그림 등)은 글로 읽어 보여 줄 수 없으니 언제나 새 탭으로 연다
+      if (target.extension !== "md" || (e as MouseEvent).metaKey || (e as MouseEvent).ctrlKey) {
         void this.app.workspace.openLinkText(href, file.path, true);
         this.close();
         return;
@@ -2244,6 +2472,11 @@ export class VerseInsertModal extends Modal {
   }
 
   private moveHighlight(dir: 1 | -1) {
+    // 책 설교 목록 — ↓ ↑ 로 설교를 넘겨 본다 (절 목록이 없으므로 ⌥ 없이)
+    if (this.bookView) {
+      if (dir > 0 || this.previewOpen) this.stepNote(dir);
+      return;
+    }
     const count = this.keywordHits ? this.keywordView.length : (this.loaded?.verses.length ?? 0);
     if (count === 0) {
       this.moveRecentFocus(dir); // 빈 화면 — 「최근」 칩으로

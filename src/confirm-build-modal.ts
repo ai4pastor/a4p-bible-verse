@@ -41,6 +41,9 @@ export class ConfirmBuildModal extends Modal {
     const ok = buttons.createEl("button", { text: "지금 만들기", cls: "mod-cta" });
     ok.addEventListener("click", () => this.finish(true));
     this.scope.register([], "Enter", (e) => {
+      // 「취소」에 포커스를 옮긴 뒤의 Enter는 취소다 — 포커스가 단추에 있으면 그 단추를 누른 것으로 한다
+      const active = this.contentEl.ownerDocument.activeElement;
+      if (active instanceof HTMLButtonElement && this.contentEl.contains(active)) return;
       e.preventDefault();
       this.finish(true);
     });
